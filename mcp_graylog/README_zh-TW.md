@@ -1,10 +1,10 @@
 # Graylog MCP Server
 
-這是 **Graylog** 的 [Model Context Protocol](https://modelcontextprotocol.io) (MCP) 伺服器，以單一檔案提供進階的記錄分析、統計與匯出功能。共提供 **33 個工具** (31 個分析／管理工具 + 2 個預設隱藏的除錯工具)，並運用多種技巧突破 Graylog 標準 API 的結果數量限制 (Export API、時間切片、智慧分頁)，讓資料量非常大時的計數與分布依然準確。
+這是 **Graylog** 的 [Model Context Protocol](https://modelcontextprotocol.io) (MCP) 伺服器，以單一檔案提供進階的記錄分析、統計與匯出功能。共提供 **35 個工具** (33 個分析／管理工具 + 2 個預設隱藏的除錯工具)，並運用多種技巧突破 Graylog 標準 API 的結果數量限制 (Export API、時間切片、智慧分頁)，讓資料量非常大時的計數與分布依然準確。
 
 - 作者：Jason Cheng (Jason Tools)
 - 授權：MIT
-- 版本：1.12.0
+- 版本：1.13.0
 - 傳輸方式：`stdio` (預設)、`sse`、`streamable-http`
 - 語言：[English](README.md) · [繁體中文](README_zh-TW.md)
 
@@ -13,6 +13,7 @@
 ## 功能特色
 
 - **準確的統計**：總筆數、主要來源、層級分布、時間模式與欄位分布都在 OpenSearch 對整個範圍彙總 (精確、請求數少)；需要原始訊息的工具才用突破策略 (Export API、時間切片、分頁) 並去除重複。
+- **查詢輔助**：`discover_fields` 列出查詢結果有哪些欄位、某個字出現在哪個欄位；查無結果時回傳 `zero_result_hints`，指出是哪個條件出問題，並附上改好的查詢與實際筆數。
 - **分析**：時間模式 (尖峰／暴增)、來源排名、錯誤模式擷取、記錄層級分布 (含錯誤率／警告率)，以及任意欄位的值分布。
 - **搜尋與匯出**：分頁搜尋、原始記錄取樣，以及大量匯出／分析。
 - **串流與系統**：列出串流、伺服器版本／叢集／節點資訊。
@@ -66,6 +67,11 @@ uvx --with httpx --with mcp --with uvicorn --with starlette \
 | `GRAYLOG_MAX_RESULT_WINDOW` | — | `10000` | OpenSearch 的 `index.max_result_window`；universal 搜尋會限制在這個筆數內 |
 | `GRAYLOG_MCP_LOG_FILE` | — | `~/.mcp_graylog.log` | 獨立執行時的記錄檔 (每 20 MB 輪替，保留 3 份)；設 `off` 停用 |
 | `GRAYLOG_ENABLE_DEBUG_TOOLS` | — | 關閉 | 設 `1` 才列出兩個除錯工具 |
+| `GRAYLOG_AGG_MAX_ROWS` | — | `10000` | `aggregate_logs` 最多回傳幾列 (OpenSearch 的 `search.max_buckets` 是 65535) |
+| `GRAYLOG_AGG_MAX_TIME_BUCKETS` | — | `500` | 時間分桶上限；超過時自動放大時間單位 |
+| `GRAYLOG_ZERO_HINTS` | — | 開啟 | 設 `0` 關閉 `zero_result_hints` |
+| `GRAYLOG_ZERO_HINT_MAX_CALLS` | — | `10` | 一次提示最多額外送幾個請求 |
+| `GRAYLOG_ZERO_HINT_SECONDS` | — | `20` | 一次提示的時間上限 (秒) |
 
 診斷：`--test` 執行連線／自我測試，`--debug` 提高記錄詳細程度，`--help` 顯示用法。
 
@@ -161,7 +167,7 @@ uvx mcpo --port 8001 --api-key "YOUR_MCPO_KEY" -- \
 
 ---
 
-## 工具 (33)
+## 工具 (35)
 
 ### 記錄統計與分析
 
@@ -169,10 +175,12 @@ uvx mcpo --port 8001 --api-key "YOUR_MCPO_KEY" -- \
 |---|---|
 | `get_log_statistics` | 彙總統計：總筆數、主要來源、層級分布、時間模式 |
 | `analyze_time_patterns` | 時間分布：每小時／每分鐘分布、尖峰時段、流量暴增 |
-| `analyze_source_distribution` | 依數量排名記錄來源 (主機／裝置) |
+| `analyze_source_distribution` | 依精確數量排名記錄來源 (主機／裝置) |
 | `analyze_error_patterns` | 錯誤關鍵字頻率、產生錯誤的來源、最近的錯誤範例 |
 | `get_log_level_analysis` | 層級分布 (ERROR/WARN/INFO/DEBUG…)，含筆數、百分比、錯誤率／警告率 |
 | `analyze_field_distribution` | 任意記錄欄位的值分布 |
+| `aggregate_logs` | 依 1～3 個欄位或時間分桶分組，計算 count、card (相異數)、min、max、sum、avg、latest、percentile、stddev，可依指標排序 |
+| `discover_fields` | 查詢結果的欄位 (出現率、相異值數、文字／keyword／數字)、狀態類欄位各值的精確筆數，以及關鍵字出現在哪個欄位，附可直接使用的查詢與筆數 |
 
 ### 搜尋與取樣
 
@@ -212,7 +220,7 @@ uvx mcpo --port 8001 --api-key "YOUR_MCPO_KEY" -- \
 | `get_event_definition` | 單一事件定義的完整設定：查詢、篩選、分組欄位、條件、排程 (間隔或 cron)、事件欄位、通知名稱與排程狀態 |
 | `search_events` | 指定時間範圍內觸發的事件／告警，可依事件定義、優先度、是否為告警或事件欄位查詢篩選；附每個事件定義的筆數並分頁 |
 | `get_event_source_messages` | 用事件的重播資訊 (時間窗、查詢、串流、分組值) 找出觸發這筆事件的原始記錄 |
-| `list_event_notifications` | 通知的類型與使用它的事件定義；收件人、URL、權杖、密碼、標頭與範本一律不回傳 (只標示哪些設定有值)，說明裡的 Email、URL、IP 也會遮蔽 |
+| `list_event_notifications` | 通知的類型與使用它的事件定義；收件人、URL、權杖、密碼、標頭與範本一律不回傳 (只標示哪些設定有值)，標題與說明裡的 Email、URL、IP 也會遮蔽 |
 
 需要的 Graylog 權限：`eventdefinitions:read` (事件定義)、`eventnotifications:read` (通知)、`search_events` 需要 **All events** 串流的讀取權限、`get_event_source_messages` 需要來源串流的讀取權限。使用者缺少權限時，只有該工具會收到 HTTP 403。
 
@@ -240,6 +248,7 @@ uvx mcpo --port 8001 --api-key "YOUR_MCPO_KEY" -- \
 ## 注意事項
 
 - **突破 API 限制。** Graylog 的搜尋 API 會限制結果數量；為了取得準確的計數／分布，本伺服器結合 Export API、時間切片與智慧分頁，再去除重複。每次批次查詢只取一次時間快照，避免子請求之間發生時間漂移。
+- **文字欄位與 keyword 欄位。** 在 Graylog 預設對應下，只有 `message`、`full_message`、`source` 是分詞的文字欄位 (不分大小寫)。其他字串欄位都是 keyword：要整個值完全相符，而且分大小寫 (`action:Blocked` 查得到，`action:blocked` 查不到)。不指定欄位的字在 keyword 欄位上也分大小寫。`discover_fields` 與 `zero_result_hints` 會指出這類問題並給出改好的查詢。
 - **查詢跳脫。** 查詢字串會依 Graylog 的跳脫規則正規化，例如 `source:router\-004` 與 `source:"router-004"` 會視為相同；未跳脫的特殊字元會經過驗證／自動修正。
 - **數字／IP 詞彙會自動加上引號。** 單獨的數字或 IPv4 詞彙 (例如 `4624`、`192.168.1.100`) 在送到 Graylog 前會先加上引號 (`AUTO_QUOTE_NUMERIC_TERMS`)。這樣可以避開欄位在串流的各個索引中對應到不同型別時所觸發的 OpenSearch `search_phase_execution`/`number_format` 例外，對 IP 來說也是語意上正確的比對方式。指定欄位的 (`port:443`)、已加引號的、萬用字元與範圍詞彙則不會更動。
 - **時間範圍為 UTC。** 絕對時間範圍以 UTC 解讀。帶有時差的輸入 (例如 `+08:00`) 現在會在查詢前正確轉換為 UTC；建議使用 `...Z` 或相對時間 `now-Nh`。可呼叫 `get_current_time` 來定出時間邊界。
@@ -251,6 +260,7 @@ uvx mcpo --port 8001 --api-key "YOUR_MCPO_KEY" -- \
 
 ## 變更記錄 (近期)
 
+- **v1.13.0** — 新增 `aggregate_logs` (最多 3 個分組欄位或時間分桶；count、card、min、max、sum、avg、latest、percentile、stddev；最多 10000 列、500 個時間分桶) 與 `discover_fields`。查無結果的工具會附上 `zero_result_hints`：哪個條件出問題、不存在或沒有資料的欄位與相近欄位名稱、keyword 大小寫不符、字其實是另一個欄位的值，每項都附改好的查詢與實際筆數 (最多 10 個請求、20 秒)。`analyze_source_distribution` 改用精確的 pivot 彙總，不再抽樣。總筆數改由一次 pivot 請求取得，結果為 0 時不再搜尋訊息 (1 小時、查無結果的 `get_log_sample` 從 17 秒降到 3 秒內，含提示)。通知標題也比照說明遮蔽。
 - **v1.12.0** — `get_log_statistics` 與 `get_log_level_analysis` 改在 OpenSearch 彙總 (整個範圍、精確計數)，不再取樣：在忙碌的 Graylog 7.2 上，1 小時的查詢從約 65 秒、52 個請求降到 0.5 秒、3 個請求。錯誤／警告比率會計入數字型 syslog 等級。`*`、`*:*` 與空查詢會依各端點接受的格式送出，universal 搜尋不超過 10000 筆的結果上限，回 404/405/415 的端點直接略過不再重試。嵌入使用：匯入時沒有副作用，可用 `call_tool(..., config=...)` 逐次指定連線，上限可用環境變數調整。除錯工具預設不列出，設 `GRAYLOG_ENABLE_DEBUG_TOOLS=1` 才會出現。
 - **v1.11.0** — 新增 5 個唯讀事件／告警工具 (`list_event_definitions`、`get_event_definition`、`search_events`、`get_event_source_messages`、`list_event_notifications`)。通知一律不回傳收件人、URL、權杖、密碼、標頭或範本，說明裡的 Email、URL、IP 也會遮蔽。
 - **v1.10.2** — 又能在 Python 3.10 與 3.11 上載入 (1.9.44 到 1.10.1 因為 f-string 運算式內含反斜線而需要 3.12)。計數在取得第一個非零結果時就停止，而伺服器以 404/405/415 拒絕的端點 (在 Graylog 7.2 上，`POST /views/search/messages` 會回傳 415) 之後會直接略過，因此計數不會再送出注定失敗的請求。

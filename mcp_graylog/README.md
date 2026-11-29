@@ -1,10 +1,10 @@
 # Graylog MCP Server
 
-A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for **Graylog**, providing advanced log analysis, statistics and export through a single file. It exposes **33 tools** (31 analysis/management + 2 debug, hidden by default), with techniques to break through Graylog's standard API result limits (Export API, time slicing, smart pagination) so counts and distributions stay accurate on very large datasets.
+A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for **Graylog**, providing advanced log analysis, statistics and export through a single file. It exposes **35 tools** (33 analysis/management + 2 debug, hidden by default), with techniques to break through Graylog's standard API result limits (Export API, time slicing, smart pagination) so counts and distributions stay accurate on very large datasets.
 
 - **Author:** Jason Cheng (Jason Tools)
 - **License:** MIT
-- **Version:** 1.12.0
+- **Version:** 1.13.0
 - **Transports:** `stdio` (default), `sse`, `streamable-http`
 - **Languages:** [English](README.md) · [繁體中文](README_zh-TW.md)
 
@@ -13,6 +13,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for **G
 ## Features
 
 - **Accurate statistics** — total counts, top sources, level breakdown, time patterns and field distributions are aggregated in OpenSearch over the whole range (exact, few requests); tools that need raw messages use breakthrough strategies (Export API, time slicing, pagination) plus deduplication.
+- **Query help** — `discover_fields` shows which fields a query's messages have and where a word lives; a search that matches nothing returns `zero_result_hints` with the condition at fault and a corrected query with its count.
 - **Analysis** — temporal patterns (peaks/spikes), source ranking, error-pattern extraction, log-level distribution (with error/warning rates), and arbitrary field value distribution.
 - **Search & export** — paginated search, raw log sampling, and high-volume export/analysis.
 - **Streams & system** — list streams, server version / cluster / node info.
@@ -66,6 +67,11 @@ Settings are resolved in this order: **CLI args > environment variables > defaul
 | `GRAYLOG_MAX_RESULT_WINDOW` | — | `10000` | OpenSearch `index.max_result_window`; universal searches are capped to it |
 | `GRAYLOG_MCP_LOG_FILE` | — | `~/.mcp_graylog.log` | Log file of the standalone server (rotated at 20 MB, 3 kept); `off` disables it |
 | `GRAYLOG_ENABLE_DEBUG_TOOLS` | — | off | `1` lists the two debug tools |
+| `GRAYLOG_AGG_MAX_ROWS` | — | `10000` | Max rows of `aggregate_logs` (OpenSearch `search.max_buckets` is 65535) |
+| `GRAYLOG_AGG_MAX_TIME_BUCKETS` | — | `500` | Max time buckets; a smaller interval is widened |
+| `GRAYLOG_ZERO_HINTS` | — | on | `0` turns off `zero_result_hints` |
+| `GRAYLOG_ZERO_HINT_MAX_CALLS` | — | `10` | Max extra requests for one set of hints |
+| `GRAYLOG_ZERO_HINT_SECONDS` | — | `20` | Time limit for one set of hints |
 
 Diagnostics: `--test` runs a connectivity/self test, `--debug` raises log verbosity, `--help` prints usage.
 
@@ -162,7 +168,7 @@ Each tool is then available at `POST http://host:8001/<tool_name>` with `Authori
 
 ---
 
-## Tools (33)
+## Tools (35)
 
 ### Log statistics & analysis
 
@@ -170,10 +176,12 @@ Each tool is then available at `POST http://host:8001/<tool_name>` with `Authori
 |---|---|
 | `get_log_statistics` | Aggregated stats: total count, top sources, level breakdown, time patterns |
 | `analyze_time_patterns` | Temporal distribution: hourly/minute breakdown, peak times, traffic spikes |
-| `analyze_source_distribution` | Rank log sources (hosts/devices) by volume |
+| `analyze_source_distribution` | Rank log sources (hosts/devices) by exact volume |
 | `analyze_error_patterns` | Error keyword frequency, error-producing sources, recent error samples |
 | `get_log_level_analysis` | Level distribution (ERROR/WARN/INFO/DEBUG…) with counts, pct, error/warning rate |
 | `analyze_field_distribution` | Value distribution for any log field |
+| `aggregate_logs` | Group by 1–3 fields or time buckets with count, card (distinct), min, max, sum, avg, latest, percentile, stddev; sortable by a metric |
+| `discover_fields` | Fields of a query's messages (presence, distinct values, text/keyword/number), exact counts of status-like fields, and where a keyword lives, with ready-to-use queries and counts |
 
 ### Search & sampling
 
@@ -213,7 +221,7 @@ Each tool is then available at `POST http://host:8001/<tool_name>` with `Authori
 | `get_event_definition` | Full configuration of one definition: query, filters, group-by, conditions, schedule (interval or cron), event fields, notification names, scheduler status |
 | `search_events` | Triggered events/alerts in a time range, filtered by definition, priority, alert flag or a query on event fields; includes counts per definition; paginated |
 | `get_event_source_messages` | The log messages behind one event, rebuilt from its replay info (window, query, streams, group-by values) |
-| `list_event_notifications` | Notifications with type and the definitions that use them; recipients, URLs, tokens, passwords, headers and templates are never returned (only which settings are set), and emails/URLs/IPs in descriptions are masked |
+| `list_event_notifications` | Notifications with type and the definitions that use them; recipients, URLs, tokens, passwords, headers and templates are never returned (only which settings are set), and emails/URLs/IPs in titles and descriptions are masked |
 
 Graylog permissions needed: `eventdefinitions:read` (definitions), `eventnotifications:read` (notifications), read access to the **All events** stream for `search_events`, and read access to the source streams for `get_event_source_messages`. A token of a user without these gets HTTP 403 for that tool only.
 
@@ -241,6 +249,7 @@ Hidden from the tool list unless `GRAYLOG_ENABLE_DEBUG_TOOLS=1`.
 ## Notes
 
 - **API-limit breakthrough.** Graylog's search API caps result sizes; for accurate counts/distributions this server combines the Export API, time slicing and smart pagination, then de-duplicates. A single time snapshot is taken per batch query to avoid time drift between sub-requests.
+- **Text vs keyword fields.** With Graylog's default mapping only `message`, `full_message` and `source` are analyzed text (case-insensitive word match). Every other string field is a keyword: the whole value must match and case matters (`action:Blocked` finds results, `action:blocked` finds none). Bare words are case-sensitive on keyword fields too. `discover_fields` and `zero_result_hints` point this out with the corrected query.
 - **Query escaping.** Query strings are normalized to Graylog's escaping rules — e.g. `source:router\-004` vs `source:"router-004"` are treated equivalently; unescaped special characters are validated/auto-fixed.
 - **Numeric/IP terms are auto-quoted.** Bare numeric or IPv4 tokens (e.g. `4624`, `192.168.1.100`) are wrapped in quotes before hitting Graylog (`AUTO_QUOTE_NUMERIC_TERMS`). This sidesteps OpenSearch `search_phase_execution`/`number_format` exceptions that fire when a field is mapped with conflicting types across a stream's indices, and is the semantically-correct match for an IP. Field-scoped (`port:443`), already-quoted, wildcard and range tokens are left untouched.
 - **Time ranges are UTC.** Absolute ranges are interpreted as UTC. Offset-bearing input (e.g. `+08:00`) is now correctly converted to UTC before querying; prefer `...Z` or relative `now-Nh`. Call `get_current_time` to anchor boundaries.
@@ -252,6 +261,7 @@ Hidden from the tool list unless `GRAYLOG_ENABLE_DEBUG_TOOLS=1`.
 
 ## Changelog (recent)
 
+- **v1.13.0** — New `aggregate_logs` (group by up to 3 fields or time buckets; count, card, min, max, sum, avg, latest, percentile, stddev; rows capped at 10000, buckets at 500) and `discover_fields`. Tools that match nothing add `zero_result_hints`: the condition at fault, unknown/empty fields with similar names, keyword case mismatches and words that are another field's value, each with a corrected query and its count (at most 10 requests / 20 s). `analyze_source_distribution` uses an exact pivot instead of a sample. Totals come from one pivot request; a zero result no longer runs the message search (a 1-hour zero-result `get_log_sample` went from 17 s to under 3 s, hints included). Notification titles are masked like descriptions.
 - **v1.12.0** — `get_log_statistics` and `get_log_level_analysis` aggregate in OpenSearch (exact, whole range) instead of sampling: a 1-hour call on a busy Graylog 7.2 went from ~65 s / 52 requests to 0.5 s / 3. Error/warning rates now count numeric syslog levels. Queries `*`, `*:*` and empty are sent in the form each endpoint accepts, universal searches stay within the 10000 result window, and endpoints answering 404/405/415 are skipped instead of retried. Embedding: no side effects on import, `call_tool(..., config=...)` per call, limits via environment variables. Debug tools hidden unless `GRAYLOG_ENABLE_DEBUG_TOOLS=1`.
 - **v1.11.0** — Added 5 read-only event/alert tools (`list_event_definitions`, `get_event_definition`, `search_events`, `get_event_source_messages`, `list_event_notifications`). Notifications never return recipients, URLs, tokens, passwords, headers or templates, and emails/URLs/IPs in their descriptions are masked.
 - **v1.10.2** — Loads on Python 3.10 and 3.11 again (1.9.44 to 1.10.1 needed 3.12 because of a backslash inside an f-string expression). Counts stop at the first non-zero result, and an endpoint the server rejects with 404/405/415 (on Graylog 7.2, `POST /views/search/messages` gives 415) is skipped from then on, so a count no longer sends requests that always fail.
