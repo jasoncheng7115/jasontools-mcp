@@ -1,6 +1,6 @@
 # Zimbra MCP Server
 
-**Version:** 1.14.0
+**Version:** 1.14.1
 **Author:** Jason Cheng (co-created with Claude Code)
 **License:** MIT
 **Last Updated:** 2026-11-23
@@ -623,7 +623,15 @@ export ZIMBRA_LOG_LEVEL=DEBUG
 
 ## 📜 Version History
 
-### v1.14.0 (2026-11-23) - Current
+### v1.14.1 (2026-12-04) - Current
+
+**FIX — `saveDraft` recipient parameters had no type in the schema**
+
+- `to`, `cc` and `bcc` are declared as a string or a list of strings (`cc` / `bcc` may also be
+  null). With no type, clients could emit a bare address that was not valid JSON, and the call
+  failed before reaching the server. Behavior is unchanged.
+
+### v1.14.0 (2026-11-23)
 
 **FEATURE — HTML drafts and signatures; FIX — unknown arguments were ignored**
 

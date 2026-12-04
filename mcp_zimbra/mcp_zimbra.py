@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-MCP server for Zimbra Collaboration Suite - v1.14.0
+MCP server for Zimbra Collaboration Suite - v1.14.1
 ===============================================================================
 Author: Jason Cheng (co-created with Claude Code)
 License: MIT
 Repository: https://github.com/jasoncheng7115/jasontools-mcp
 Created: 2025-01-27
-Updated: 2026-11-23
+Updated: 2026-12-04
 
 Reference:
 This implementation follows design patterns from mcp_wazuh_sample.py
@@ -16,6 +16,10 @@ FastMCP-based Zimbra integration providing comprehensive email system monitoring
 and analysis capabilities through natural language interactions.
 
 Version History:
+- v1.14.1 (2026-12-04): FIX - saveDraft recipient parameters had no type in the schema
+  - to / cc / bcc are declared as a string or a list of strings (cc / bcc also null).
+    The untyped schema let clients emit a bare address that was not valid JSON, so the
+    call failed before reaching the server.
 - v1.14.0 (2026-11-23): FEATURE - HTML drafts and signatures; FIX - unknown arguments were ignored
   - saveDraft: body_html builds an HTML draft (multipart/alternative; text/plain from `body`
     or converted from the HTML). Replies/forwards quote the original as HTML under a
@@ -6895,11 +6899,11 @@ def _get_default_signature(account: str, for_reply: bool) -> Optional[Dict[str, 
 
 @_tool()
 def saveDraft(account: str,
-              to: Any,
+              to: Union[str, List[str]],
               subject: str,
               body: Optional[str] = None,
-              cc: Optional[Any] = None,
-              bcc: Optional[Any] = None,
+              cc: Optional[Union[str, List[str]]] = None,
+              bcc: Optional[Union[str, List[str]]] = None,
               reply_to_msg_id: Optional[str] = None,
               is_forward: bool = False,
               attachments: Optional[List[Dict[str, str]]] = None,
