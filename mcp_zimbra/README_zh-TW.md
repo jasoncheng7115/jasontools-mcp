@@ -1,6 +1,6 @@
 # Zimbra MCP Server
 
-**版本：** 1.14.1
+**版本：** 1.15.0
 **作者：** Jason Cheng (與 Claude Code 共同建置)
 **授權：** MIT
 **最後更新：** 2026-11-23
@@ -54,7 +54,7 @@
 
 mcp_zimbra 支援兩種認證模式：
 
-### 管理員模式 (44 個基本工具 + 16 個 mail_read 工具)
+### 管理員模式 (46 個基本工具 + 16 個 mail_read 工具)
 
 可完整使用所有 Zimbra 管理工具。信件讀取工具需要 `ZIMBRA_ENABLE_MAIL_READ=true`。
 
@@ -65,7 +65,7 @@ export ZIMBRA_ADMIN_PASS="admin_password"
 export ZIMBRA_ENABLE_MAIL_READ="true"   # Optional: enable mail read tools
 ```
 
-### 使用者模式 (13 個基本工具 + 16 個 mail_read 工具)
+### 使用者模式 (15 個基本工具 + 16 個 mail_read 工具)
 
 只能存取個人信箱。透過網頁用戶端 API 以一般使用者身分認證。
 
@@ -91,7 +91,7 @@ export ZIMBRA_ENABLE_MAIL_READ="true"   # Optional: enable mail read tools
 **使用者模式工具 (一律可用)：**
 | 類別 | 工具 |
 |----------|-------|
-| 信件寫入 | saveDraft, searchContacts |
+| 信件寫入 | saveDraft, listDrafts, deleteDraft, searchContacts |
 | 目錄 | searchGal |
 | 追蹤 | 6 個 jt_zmmsgtrace 工具 (有設定時) |
 | 系統 | health_check, clear_cache, cache_stats, getVersionInfo |
@@ -380,7 +380,7 @@ python3 mcp_zimbra.py --transport streamable-http --host 0.0.0.0 --port 8000 --a
 | `getInactiveAccounts` | 列出閒置 N 天以上的帳號 |
 | `searchByAttribute` | 以通用 LDAP 篩選條件搜尋任意屬性 |
 
-### 信件搜尋 (10 個工具)
+### 信件搜尋 (12 個工具)
 
 | 工具 | 說明 |
 |------|-------------|
@@ -393,6 +393,8 @@ python3 mcp_zimbra.py --transport streamable-http --host 0.0.0.0 --port 8000 --a
 | `waitForMail` | **⚡ 新增**：等待指定寄件者／主旨的郵件送達 (輪詢，最長 10 分鐘) |
 | `listFolders` | 列出信箱資料夾，可用關鍵字篩選；每個資料夾附 `subfolder_count` |
 | `saveDraft` | **⚡ 更新**：將新郵件或回覆／轉寄存成草稿供檢查 (不會寄出任何郵件)；純文字或 HTML (`body_html`)；可插入預設簽名檔 (`include_signature`)；附件可用 base64 提供，或取自其他郵件 |
+| `listDrafts` | **⚡ 新增**：列出草稿匣的草稿 (新的在前)，附 id、收件者與內文摘要 |
+| `deleteDraft` | **⚡ 新增**：把草稿移到垃圾桶 (不是永久刪除)；只接受草稿匣裡的草稿，有任何一筆不是就整批不刪；支援 `dry_run` |
 | `searchContacts` | 搜尋使用者的個人通訊錄／聯絡人 |
 
 `saveDraft` 沒給 `body_html` 時存成純文字草稿，放在 `body` 的 HTML 標籤會照字面顯示。
@@ -404,6 +406,11 @@ python3 mcp_zimbra.py --transport streamable-http --host 0.0.0.0 --port 8000 --a
 若帳號另外設了「回覆／轉寄用」簽名檔，就改用那一個。帳號沒有簽名檔時照樣存草稿，結果的
 `signature` 為 `null`。HTML 可以與附件並用，Zimbra 會把 `multipart/alternative` 內文與檔案
 包進 `multipart/mixed`。
+
+`saveDraft(draft_id=...)` 會直接改寫既有草稿，id 不變；只接受草稿匣裡的草稿。整封草稿會重寫，
+要保留的欄位 (`to`、`cc`、`bcc`、`subject`、`body`) 都要再給一次。回覆／轉寄的關聯與附件沒有
+重新指定時會沿用 (`attachments=[]` 代表移除附件)，原信也會重新引用。`deleteDraft` 只會把草稿
+移到垃圾桶，只要有任何一個 id 不是草稿匣裡的草稿，整批都不處理。仍然沒有任何寄信的工具。
 
 自 v1.14.0 起，所有工具遇到沒有宣告的參數會回錯誤並列出可用的參數。之前未知參數會被直接
 丟掉：`createAppointment(description=...)` 會建出一筆沒有內文的約會。現在 `description`
@@ -489,8 +496,8 @@ jt_zmmsgtrace 服務，而不是 Zimbra 的 SOAP API。
 | `clear_cache` | 清除所有快取的 API 回應 |
 | `cache_stats` | 取得快取使用統計 |
 
-**合計：管理員模式 60 個工具** (44 個基本 + 16 個 mail_read)：6 個帳號 + 3 個通訊群組 + 3 個郵件佇列 + 2 個統計 + 9 個系統 + 3 個權限 + 5 個批次稽核 + 10 個信件搜尋 (8 個† + saveDraft、searchContacts) + 2 個信件整理† + 6 個行事曆與工作† + 1 個目錄 + 1 個進階通訊群組 + 3 個公用工具 + 6 個 jt_zmmsgtrace
-**合計：使用者模式 29 個工具** (13 個基本 + 16 個 mail_read)：10 個信件搜尋 + 2 個信件整理† + 6 個行事曆與工作† + 1 個目錄 + 3 個公用工具 + 1 個版本 + 6 個 jt_zmmsgtrace
+**合計：管理員模式 62 個工具** (46 個基本 + 16 個 mail_read)：6 個帳號 + 3 個通訊群組 + 3 個郵件佇列 + 2 個統計 + 9 個系統 + 3 個權限 + 5 個批次稽核 + 12 個信件搜尋 (8 個† + saveDraft、listDrafts、deleteDraft、searchContacts) + 2 個信件整理† + 6 個行事曆與工作† + 1 個目錄 + 1 個進階通訊群組 + 3 個公用工具 + 6 個 jt_zmmsgtrace
+**合計：使用者模式 31 個工具** (15 個基本 + 16 個 mail_read)：12 個信件搜尋 + 2 個信件整理† + 6 個行事曆與工作† + 1 個目錄 + 3 個公用工具 + 1 個版本 + 6 個 jt_zmmsgtrace
 
 †信件讀取工具需要 `ZIMBRA_ENABLE_MAIL_READ=true`
 
@@ -613,7 +620,19 @@ export ZIMBRA_LOG_LEVEL=DEBUG
 
 ## 📜 版本紀錄
 
-### v1.14.1 (2026-12-04) - 目前版本
+### v1.15.0 (2026-12-04) - 目前版本
+
+**新功能：修改與刪除草稿；修正：Zimbra 的錯誤原因被吃掉**
+
+- `saveDraft`：新增 `draft_id`，直接改寫既有草稿 (id 不變)，只接受草稿匣裡的草稿。回覆／轉寄
+  關聯與附件沒有重新指定時會沿用 (`attachments=[]` 代表移除)，原信會重新引用。
+- `deleteDraft` (新增)：把草稿移到垃圾桶，不會永久刪除。每個 id 都必須是草稿匣裡的草稿，
+  否則整批不刪。支援 `dry_run`。
+- `listDrafts` (新增)：列出草稿匣的草稿，新的在前，附 id、收件者與內文摘要。
+- 信箱類請求：遇到 SOAP fault (HTTP 500) 會直接回報 Zimbra 的原因，例如 `no such message`，
+  不再重試三次後只剩 `500 Server Error`。
+
+### v1.14.1 (2026-12-04)
 
 **修正：`saveDraft` 收件者參數在 schema 中沒有型別**
 

@@ -1,6 +1,6 @@
 # Zimbra MCP Server
 
-**Version:** 1.14.1
+**Version:** 1.15.0
 **Author:** Jason Cheng (co-created with Claude Code)
 **License:** MIT
 **Last Updated:** 2026-11-23
@@ -54,7 +54,7 @@ FastMCP-based integration for Zimbra Collaboration Suite, providing comprehensiv
 
 mcp_zimbra supports two authentication modes:
 
-### Admin Mode (44 base + 16 mail_read)
+### Admin Mode (46 base + 16 mail_read)
 
 Full access to all Zimbra administration tools. Mail read tools require `ZIMBRA_ENABLE_MAIL_READ=true`.
 
@@ -65,7 +65,7 @@ export ZIMBRA_ADMIN_PASS="admin_password"
 export ZIMBRA_ENABLE_MAIL_READ="true"   # Optional: enable mail read tools
 ```
 
-### User Mode (13 base + 16 mail_read)
+### User Mode (15 base + 16 mail_read)
 
 Personal mailbox access only. Authenticates as a regular user via the web client API.
 
@@ -91,7 +91,7 @@ export ZIMBRA_ENABLE_MAIL_READ="true"   # Optional: enable mail read tools
 **User Mode Tools (always available):**
 | Category | Tools |
 |----------|-------|
-| Mail Write | saveDraft, searchContacts |
+| Mail Write | saveDraft, listDrafts, deleteDraft, searchContacts |
 | Directory | searchGal |
 | Trace | 6 jt_zmmsgtrace tools (if configured) |
 | System | health_check, clear_cache, cache_stats, getVersionInfo |
@@ -383,7 +383,7 @@ Endpoint: `http://<host>:<port>/mcp` (stateless — no session is kept between r
 | `getInactiveAccounts` | List accounts inactive for N+ days |
 | `searchByAttribute` | Generic LDAP filter search for any attribute |
 
-### Mail Search (10 tools)
+### Mail Search (12 tools)
 
 | Tool | Description |
 |------|-------------|
@@ -396,6 +396,8 @@ Endpoint: `http://<host>:<port>/mcp` (stateless — no session is kept between r
 | `waitForMail` | **⚡ NEW** - Wait until a mail from a sender / with a subject arrives (polls, up to 10 min) |
 | `listFolders` | List mailbox folders with optional keyword filter; each folder has `subfolder_count` |
 | `saveDraft` | **⚡ UPDATED** - Save new email or reply/forward as draft for review (nothing is sent); plain text or HTML (`body_html`); optional default signature (`include_signature`); attachments as base64 or taken from another message |
+| `listDrafts` | **⚡ NEW** - Drafts in the Drafts folder, newest first, with ids, recipients and a snippet |
+| `deleteDraft` | **⚡ NEW** - Move drafts to Trash (not a permanent delete); only drafts in Drafts are accepted, otherwise nothing is deleted; `dry_run` |
 | `searchContacts` | Search user's personal address book / contacts |
 
 `saveDraft` writes a plain-text draft unless `body_html` is given; HTML tags put in `body`
@@ -409,6 +411,13 @@ the new text and the quote; replies and forwards use the reply/forward signature
 account has one set. If the account has no signature the draft is saved without one and the
 result has `signature: null`. Attachments can be combined with HTML; Zimbra nests the
 `multipart/alternative` body and the files in `multipart/mixed`.
+
+`saveDraft(draft_id=...)` replaces an existing draft in place and keeps its id. Only drafts in
+the Drafts folder are accepted. The whole draft is rewritten, so pass every field to keep
+(`to`, `cc`, `bcc`, `subject`, `body`). The reply/forward link and the attachments carry over
+unless given again (`attachments=[]` removes them), and the original is quoted again.
+`deleteDraft` only moves drafts to Trash, and refuses the whole call if any id is not a draft
+in Drafts. There is still no tool that sends mail.
 
 Every tool refuses arguments it does not declare and lists the valid ones (since v1.14.0).
 Before that, an unknown argument was dropped silently: `createAppointment(description=...)`
@@ -498,8 +507,8 @@ separate jt_zmmsgtrace service rather than Zimbra's SOAP API.
 | `clear_cache` | Clear all cached API responses |
 | `cache_stats` | Get cache usage statistics |
 
-**Total: 60 tools in admin mode** (44 base + 16 mail_read) — 6 Account + 3 Distribution Lists + 3 Mail Queue + 2 Statistics + 9 System + 3 Rights + 5 Bulk Audit + 10 Mail Search (8† + saveDraft, searchContacts) + 2 Mail Organize† + 6 Calendar & Tasks† + 1 Directory + 1 Advanced DL + 3 Utilities + 6 jt_zmmsgtrace
-**Total: 29 tools in user mode** (13 base + 16 mail_read) — 10 Mail Search + 2 Mail Organize† + 6 Calendar & Tasks† + 1 Directory + 3 Utilities + 1 Version + 6 jt_zmmsgtrace
+**Total: 62 tools in admin mode** (46 base + 16 mail_read) — 6 Account + 3 Distribution Lists + 3 Mail Queue + 2 Statistics + 9 System + 3 Rights + 5 Bulk Audit + 12 Mail Search (8† + saveDraft, listDrafts, deleteDraft, searchContacts) + 2 Mail Organize† + 6 Calendar & Tasks† + 1 Directory + 1 Advanced DL + 3 Utilities + 6 jt_zmmsgtrace
+**Total: 31 tools in user mode** (15 base + 16 mail_read) — 12 Mail Search + 2 Mail Organize† + 6 Calendar & Tasks† + 1 Directory + 3 Utilities + 1 Version + 6 jt_zmmsgtrace
 
 †Mail Read tools require `ZIMBRA_ENABLE_MAIL_READ=true`
 
@@ -623,7 +632,20 @@ export ZIMBRA_LOG_LEVEL=DEBUG
 
 ## 📜 Version History
 
-### v1.14.1 (2026-12-04) - Current
+### v1.15.0 (2026-12-04) - Current
+
+**FEATURE — change and delete drafts; FIX — Zimbra error reasons were lost**
+
+- `saveDraft`: new `draft_id` replaces an existing draft in place (same id). Only drafts in the
+  Drafts folder are accepted. The reply/forward link and the attachments carry over unless given
+  again (`attachments=[]` removes them); the original is quoted again.
+- `deleteDraft` (new): moves drafts to Trash, never a permanent delete. Every id must be a draft
+  in Drafts, otherwise nothing is deleted. Supports `dry_run`.
+- `listDrafts` (new): drafts in Drafts, newest first, with ids, recipients and a snippet.
+- Mailbox requests: a SOAP fault (HTTP 500) now returns Zimbra's reason, such as
+  `no such message`, at once instead of three retries ending in `500 Server Error`.
+
+### v1.14.1 (2026-12-04)
 
 **FIX — `saveDraft` recipient parameters had no type in the schema**
 

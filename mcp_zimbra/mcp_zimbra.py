@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MCP server for Zimbra Collaboration Suite - v1.14.1
+MCP server for Zimbra Collaboration Suite - v1.15.0
 ===============================================================================
 Author: Jason Cheng (co-created with Claude Code)
 License: MIT
@@ -16,6 +16,15 @@ FastMCP-based Zimbra integration providing comprehensive email system monitoring
 and analysis capabilities through natural language interactions.
 
 Version History:
+- v1.15.0 (2026-12-04): FEATURE - change and delete drafts; FIX - Zimbra error reasons were lost
+  - saveDraft: draft_id replaces an existing draft in place (same id). Only drafts in the
+    Drafts folder are accepted. The reply/forward link and the attachments carry over unless
+    given again (attachments=[] removes them); the original is quoted again.
+  - deleteDraft: moves drafts to Trash (no permanent delete). Every id must be a draft in
+    Drafts, otherwise nothing is deleted. dry_run supported.
+  - listDrafts: drafts in Drafts, newest first, with ids, recipients and a snippet.
+  - Mailbox requests: a SOAP fault (HTTP 500) now returns Zimbra's reason (e.g. "no such
+    message") at once instead of three retries ending in "500 Server Error".
 - v1.14.1 (2026-12-04): FIX - saveDraft recipient parameters had no type in the schema
   - to / cc / bcc are declared as a string or a list of strings (cc / bcc also null).
     The untyped schema let clients emit a bare address that was not valid JSON, so the
@@ -897,6 +906,12 @@ def query_zimbra_mail_api(soap_body: str, target_account: str) -> ET.Element:
                 data=soap_request,
                 timeout=zimbra_config.request_timeout
             )
+            # Zimbra reports SOAP faults as HTTP 500. Hand the fault back so the caller sees
+            # its reason (parse_zimbra_response raises it) instead of retrying a request that
+            # will fail the same way. Auth faults still go through the retry below.
+            if (response.status_code == 500 and "Fault" in response.text
+                    and "service.AUTH_" not in response.text):
+                return ET.fromstring(response.text)
             response.raise_for_status()
             return ET.fromstring(response.text)
 
@@ -1096,6 +1111,8 @@ USAGE_HINTS = {
     "getMailAttachment": "Provide msg_id and part_id from getMailDetail results.",
     # Mail Write & Contacts
     "saveDraft": "Reply/forward auto-quotes original message. Provide only your reply text.",
+    "deleteDraft": "Drafts go to Trash. Use listDrafts to find ids.",
+    "listDrafts": "Pass an id to saveDraft(draft_id=...) to change a draft, or to deleteDraft.",
     "createFolder": "Pass parent as the exact path from listFolders. Mind the warning when the parent is near the webmail display limit.",
     "moveMail": "Use ids from searchMail. Check the folder with searchMail(folder=...) afterwards if needed.",
     "searchGal": "Use search_type to filter: account, resource, or all.",
@@ -5523,6 +5540,7 @@ def searchCalendar(account: str,
                     try:
                         detail_root = query_zimbra_mail_api(
                             f'<GetAppointmentRequest xmlns="urn:zimbraMail" id="{record["id"]}"/>', account)
+                        parse_zimbra_response(detail_root, namespace="urn:zimbraMail")
                         detail_appt = detail_root.find(f'.//{{{ns_mail}}}appt')
                         comp = detail_root.find(f'.//{{{ns_mail}}}comp')
                         if comp is not None:
@@ -5740,6 +5758,7 @@ def createAppointment(account: str,
                            calExpandInstEnd="{int((day + timedelta(days=1)).timestamp() * 1000)}">
                 <query>inid:{folder_id}</query>
             </SearchRequest>""", account)
+            parse_zimbra_response(dup_root, namespace="urn:zimbraMail")
             ns_mail = 'urn:zimbraMail'
             for appt in dup_root.findall(f'.//{{{ns_mail}}}appt'):
                 if appt.get('name', '').strip() != subject.strip():
@@ -6897,6 +6916,58 @@ def _get_default_signature(account: str, for_reply: bool) -> Optional[Dict[str, 
     return None
 
 
+_DRAFTS_FOLDER_NUM = "6"
+
+
+def _read_draft(account: str, draft_id: str) -> dict:
+    """Read one message of `account` and say whether it is a draft in Drafts.
+
+    Only the number after the mailbox uuid is sent, so the lookup stays inside `account`'s
+    mailbox; a uuid prefix that names another mailbox is refused.
+    """
+    raw = str(draft_id or "").strip()
+    num = _folder_num(raw)
+    if not num.isdigit():
+        return {"error": f"Invalid draft id '{raw}'."}
+    ns = '{urn:zimbraMail}'
+    try:
+        r = query_zimbra_mail_api(f'<GetMsgRequest xmlns="urn:zimbraMail"><m id="{num}"/></GetMsgRequest>', account)
+        parse_zimbra_response(r, namespace="urn:zimbraMail")
+    except Exception as e:
+        return {"error": f"Draft {raw} not found in {account}: {e}"}
+    m = r.find(f'.//{ns}m')
+    if m is None:
+        return {"error": f"Draft {raw} not found in {account}."}
+    full_id = m.get('id', num)
+    if ":" in raw and ":" in full_id and raw.split(":")[0] != full_id.split(":")[0]:
+        return {"error": f"Draft id '{raw}' belongs to a different mailbox than {account}."}
+    su = m.find(f'{ns}su')
+    attachments = []
+
+    def walk(el):
+        for mp in el.findall(f'{ns}mp'):
+            if mp.get('filename'):
+                attachments.append({"part_id": mp.get('part', ''), "filename": mp.get('filename')})
+            walk(mp)
+    walk(m)
+    flags = m.get('f', '')
+    folder_num = _folder_num(m.get('l', ''))
+    return {"num": num, "id": full_id, "folder_num": folder_num, "is_draft": 'd' in flags,
+            "in_drafts": folder_num == _DRAFTS_FOLDER_NUM,
+            "subject": su.text if su is not None and su.text else "",
+            "to": [e.get('a', '') for e in m.findall(f'{ns}e') if e.get('t') == 't'],
+            "origid": m.get('origid') or None, "rt": m.get('rt') or None, "attachments": attachments}
+
+
+def _not_a_draft_reason(d: dict) -> Optional[str]:
+    if d.get("error"):
+        return d["error"]
+    if not d["is_draft"] or not d["in_drafts"]:
+        return (f"Message {d['id']} ('{d['subject']}') is not a draft in the Drafts folder; "
+                "only drafts in Drafts can be changed or deleted.")
+    return None
+
+
 @_tool()
 def saveDraft(account: str,
               to: Union[str, List[str]],
@@ -6908,8 +6979,9 @@ def saveDraft(account: str,
               is_forward: bool = False,
               attachments: Optional[List[Dict[str, str]]] = None,
               body_html: Optional[str] = None,
-              include_signature: bool = False) -> str:
-    """Save a new email or a reply/forward as draft. When replying, original message is auto-quoted.
+              include_signature: bool = False,
+              draft_id: Optional[str] = None) -> str:
+    """Save a new email or a reply/forward as draft, or replace an existing draft (draft_id). When replying, original message is auto-quoted.
 
     Without body_html the draft is plain text (HTML tags in `body` show up literally).
     With body_html the draft is HTML (multipart/alternative: text/html from body_html,
@@ -6933,12 +7005,27 @@ def saveDraft(account: str,
             "reply/forward" signature when one is set) between your text and the quoted original.
             Default: false (no signature). If the account has no signature, the draft is saved
             without one and the result says signature=null.
+        draft_id: Replace this existing draft instead of creating a new one (id from saveDraft
+            or listDrafts). Only drafts in the Drafts folder can be replaced. The whole draft is
+            rewritten, so pass every field to keep (to, cc, bcc, subject, body). Carried over
+            unless given again: the reply/forward link (the original is quoted again) and the
+            attachments (attachments=[] removes them). Default: none (new draft).
 
     Nothing is sent: the draft appears in Drafts for a person to check and send. `to`, `cc`
     and `bcc` accept a comma-separated string or a list.
     """
     logger.info(f"Saving draft: account={account}, to={to}, subject={subject}, reply_to={reply_to_msg_id}, "
-                f"html={bool(body_html)}, signature={include_signature}")
+                f"html={bool(body_html)}, signature={include_signature}, draft_id={draft_id}")
+
+    existing = None
+    if draft_id is not None and str(draft_id).strip():
+        existing = _read_draft(account, draft_id)
+        reason = _not_a_draft_reason(existing)
+        if reason:
+            return tool_response({"status": "error", "message": reason})
+        if not reply_to_msg_id and existing["origid"] and existing["rt"] in ("r", "w"):
+            reply_to_msg_id = existing["origid"]
+            is_forward = existing["rt"] == "w"
 
     if not (body and body.strip()) and not (body_html and body_html.strip()):
         return tool_response({"status": "error", "message": "Give body (plain text) or body_html (HTML)."})
@@ -7056,6 +7143,14 @@ def saveDraft(account: str,
 
         attach_xml = ''
         attached = []
+        kept_attachments = []
+        if existing and attachments is None and existing["attachments"]:
+            mps = []
+            for a in existing["attachments"]:
+                mps.append(f'<mp mid="{_xml_text(existing["id"])}" part="{_xml_text(a["part_id"])}"/>')
+                kept_attachments.append(a["filename"])
+            attach_xml = f'<attach>{"".join(mps)}</attach>'
+            attached = list(kept_attachments)
         if attachments:
             aids, mps = [], []
             for att in attachments:
@@ -7074,6 +7169,8 @@ def saveDraft(account: str,
 
         # With <attach>, Zimbra wraps the body (text, or the multipart/alternative) and the
         # files in multipart/mixed itself.
+        if existing:
+            msg_attrs = f'id="{existing["num"]}" ' + msg_attrs
         soap_body = f"""
         <SaveDraftRequest xmlns="urn:zimbraMail">
             <m {msg_attrs}>
@@ -7091,8 +7188,8 @@ def saveDraft(account: str,
         ns_mail = 'urn:zimbraMail'
         msg_elem = root.find(f'.//{{{ns_mail}}}m')
 
-        draft_id = msg_elem.get('id', '') if msg_elem is not None else ''
-        _audit_write("saveDraft", account, {"draft_id": draft_id, "to": to, "cc": cc or None, "subject": subject,
+        new_id = msg_elem.get('id', '') if msg_elem is not None else ''
+        _audit_write("saveDraft", account, {"draft_id": new_id, "replaced": existing["id"] if existing else None, "to": to, "cc": cc or None, "subject": subject,
                                             "reply_to_msg_id": reply_to_msg_id, "attachments": attached or None,
                                             "format": "html" if is_html else "text",
                                             "signature": signature["name"] if signature else None})
@@ -7100,11 +7197,15 @@ def saveDraft(account: str,
         draft_type = "reply draft" if reply_to_msg_id and not is_forward else \
                      "forward draft" if reply_to_msg_id and is_forward else \
                      "new draft"
+        verb = "Updated" if existing else "Saved"
+        if existing:
+            draft_type = draft_type.replace("new draft", "draft")
 
         result = {
             "status": "success",
             "account": account,
-            "draft_id": draft_id,
+            "draft_id": new_id,
+            "updated": bool(existing),
             "format": "html" if is_html else "text",
             "signature": signature["name"] if signature else None,
             "attachments": attached or None,
@@ -7114,8 +7215,14 @@ def saveDraft(account: str,
             "bcc": bcc,
             "subject": subject,
             "reply_to_msg_id": reply_to_msg_id,
-            "display_message": f"Saved {draft_type} ({'HTML' if is_html else 'plain text'}) in {account}'s Drafts folder (ID: {draft_id})"
+            "display_message": f"{verb} {draft_type} ({'HTML' if is_html else 'plain text'}) in {account}'s Drafts folder (ID: {new_id})"
         }
+        if existing:
+            if kept_attachments:
+                result["kept_attachments"] = kept_attachments
+            if _folder_num(new_id) != existing["num"]:
+                result["replaced_draft_id"] = existing["id"]
+                result["update_note"] = "Zimbra gave the updated draft a new id; use draft_id above from now on."
         if include_signature and not signature:
             result["signature_note"] = "No default signature is set for this account (or it could not be read); saved without one."
         if reply_to_msg_id:
@@ -7130,6 +7237,100 @@ def saveDraft(account: str,
             "status": "error",
             "message": f"Failed to save draft: {str(e)}"
         })
+
+
+@_tool()
+def deleteDraft(account: str, draft_ids: Union[str, List[str]], dry_run: bool = False) -> str:
+    """Move one or more drafts to Trash (not a permanent delete; they can be restored from Trash).
+
+    Only drafts in the Drafts folder are accepted. If any id is not such a draft, nothing is
+    deleted. Sent, received and other messages are always refused.
+
+    Args:
+        account: Mailbox owner email. Example: "user@example.com".
+        draft_ids: Draft id, comma-separated ids, or a list (from saveDraft or listDrafts). Example: "a1b2...:12345".
+        dry_run: Only report what would be moved to Trash. Default: false.
+    """
+    logger.info(f"deleteDraft account={account} ids={draft_ids} dry_run={dry_run}")
+    try:
+        ids = draft_ids if isinstance(draft_ids, (list, tuple)) else str(draft_ids or "").split(",")
+        ids = [str(i).strip() for i in ids if str(i).strip()]
+        if not ids:
+            return tool_response({"status": "error", "message": "draft_ids is required."})
+        if len(ids) > 50:
+            return tool_response({"status": "error", "message": "At most 50 drafts per call."})
+        drafts = [_read_draft(account, i) for i in ids]
+        refused = [r for r in (_not_a_draft_reason(d) for d in drafts) if r]
+        if refused:
+            return tool_response({"status": "error", "message": "Nothing was deleted. " + " ".join(refused)})
+        nums = list(dict.fromkeys(d["num"] for d in drafts))
+        listed = {d["num"]: {"id": d["id"], "subject": d["subject"], "to": d["to"]} for d in drafts}
+        if dry_run:
+            return tool_response({"status": "success", "dry_run": True, "account": account,
+                                  "drafts": list(listed.values()), "count": len(listed),
+                                  "display_message": f"Dry run: would move {len(listed)} draft(s) to Trash"}, "deleteDraft")
+        root = query_zimbra_mail_api(f"""
+        <MsgActionRequest xmlns="urn:zimbraMail">
+            <action op="trash" id="{','.join(nums)}"/>
+        </MsgActionRequest>""", account)
+        parse_zimbra_response(root, namespace="urn:zimbraMail")
+        results, ok = [], 0
+        for n in nums:
+            after = _read_draft(account, n)
+            trashed = not after.get("error") and after["folder_num"] == "3"
+            ok += trashed
+            results.append({**listed[n], "in_trash": trashed})
+        _audit_write("deleteDraft", account, {"ids": [listed[n]["id"] for n in nums], "verified": ok})
+        return tool_response({"status": "success" if ok == len(nums) else "partial", "account": account,
+                              "drafts": results, "count": len(nums), "verified": ok,
+                              "display_message": f"Moved {ok}/{len(nums)} draft(s) to Trash"}, "deleteDraft")
+    except Exception as e:
+        logger.error(f"Failed to delete draft: {e}")
+        return tool_response({"status": "error", "message": f"Failed to delete draft: {str(e)}"})
+
+
+@_tool()
+def listDrafts(account: str, limit: int = 20) -> str:
+    """List the drafts in an account's Drafts folder, newest first, with their ids.
+
+    Args:
+        account: Mailbox owner email. Example: "user@example.com".
+        limit: Number of drafts (1-100). Default: 20.
+    """
+    logger.info(f"listDrafts account={account} limit={limit}")
+    try:
+        limit = max(1, min(int(limit or 20), 100))
+        root = query_zimbra_mail_api(f"""
+        <SearchRequest xmlns="urn:zimbraMail" types="message" sortBy="dateDesc" limit="{limit}" offset="0" recip="2">
+            <query>in:drafts</query>
+        </SearchRequest>""", account)
+        parse_zimbra_response(root, namespace="urn:zimbraMail")
+        ns = '{urn:zimbraMail}'
+        drafts = []
+        resp = root.find(f'.//{ns}SearchResponse')
+        resp = resp if resp is not None else root
+        for m in resp.findall(f'{ns}m'):
+            su = m.find(f'{ns}su')
+            fr = m.find(f'{ns}fr')
+            addrs = lambda t: [e.get('a', '') for e in m.findall(f'{ns}e') if e.get('t') == t]
+            d_ms = int(m.get('d', '0') or 0)
+            drafts.append({
+                "id": m.get('id', ''),
+                "subject": su.text if su is not None and su.text else "",
+                "to": addrs('t'),
+                "cc": addrs('c') or None,
+                "date": datetime.fromtimestamp(d_ms / 1000).isoformat(timespec='seconds') if d_ms else None,
+                "has_attachment": 'a' in (m.get('f') or ''),
+                "fragment": (fr.text or "")[:150] if fr is not None else "",
+            })
+        more = resp.get('more') in ('1', 'true')
+        return tool_response({"status": "success", "account": account, "drafts": drafts, "count": len(drafts),
+                              "more": more,
+                              "display_message": f"{len(drafts)} draft(s) in {account}'s Drafts"
+                                                 + (" (more exist; raise limit)" if more else "")}, "listDrafts")
+    except Exception as e:
+        logger.error(f"Failed to list drafts: {e}")
+        return tool_response({"status": "error", "message": f"Failed to list drafts: {str(e)}"})
 
 # ------------------- Directory Search -------------------
 
@@ -7726,9 +7927,9 @@ if __name__ == "__main__":
     logger.info("=" * 80)
 
     # Calculate tool count based on feature toggles
-    mail_read_count = 14 if zimbra_config.enable_mail_read else 0
+    mail_read_count = 16 if zimbra_config.enable_mail_read else 0
     if zimbra_config.auth_mode == "user":
-        tool_count = 13 + mail_read_count  # 13 base + 5 mail_read
+        tool_count = 15 + mail_read_count  # 15 base + mail_read
         logger.info(f"Available Tools ({tool_count} total, user mode: {zimbra_config.user_email}):")
         if zimbra_config.enable_mail_read:
             logger.info("  Mail Read: searchMail, getMailDetail, getConversation,")
@@ -7738,13 +7939,13 @@ if __name__ == "__main__":
             logger.info("            deleteAppointment, searchTasks")
         else:
             logger.info("  Mail Read: DISABLED (set ZIMBRA_ENABLE_MAIL_READ=true to enable)")
-        logger.info("  Mail Write: saveDraft, searchContacts")
+        logger.info("  Mail Write: saveDraft, listDrafts, deleteDraft, searchContacts")
         logger.info("  Directory: searchGal")
         logger.info("  Trace: jt_zmmsgtrace_search_by_sender/recipient/message_id/")
         logger.info("         host/time, jt_zmmsgtrace_search")
         logger.info("  System: health_check, clear_cache, cache_stats, getVersionInfo")
     else:
-        tool_count = 44 + mail_read_count  # 44 base + 5 mail_read
+        tool_count = 46 + mail_read_count  # 46 base + mail_read
         logger.info(f"Available Tools ({tool_count} total, admin mode):")
         logger.info("  Account: getAccountInfo, getAccountQuota, getAccountAliases,")
         logger.info("           unlockAccount, getAllAccounts, getAccountCount")
@@ -7766,7 +7967,7 @@ if __name__ == "__main__":
             logger.info("            deleteAppointment, searchTasks")
         else:
             logger.info("  Mail Read: DISABLED (set ZIMBRA_ENABLE_MAIL_READ=true to enable)")
-        logger.info("  Mail Write: saveDraft, searchContacts")
+        logger.info("  Mail Write: saveDraft, listDrafts, deleteDraft, searchContacts")
         logger.info("  Directory: searchGal")
         logger.info("  Trace: jt_zmmsgtrace_search_by_sender/recipient/message_id/")
         logger.info("         host/time, jt_zmmsgtrace_search")
