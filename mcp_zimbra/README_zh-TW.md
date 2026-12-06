@@ -1,9 +1,9 @@
 # Zimbra MCP Server
 
-**版本：** 1.15.0
+**版本：** 1.16.0
 **作者：** Jason Cheng (與 Claude Code 共同建置)
 **授權：** MIT
-**最後更新：** 2026-11-23
+**最後更新：** 2026-12-06
 **儲存庫：** [github.com/jasoncheng7115/jasontools-mcp](https://github.com/jasoncheng7115/jasontools-mcp)
 **語言：** [English](README.md) · [繁體中文](README_zh-TW.md)
 
@@ -54,7 +54,7 @@
 
 mcp_zimbra 支援兩種認證模式：
 
-### 管理員模式 (46 個基本工具 + 16 個 mail_read 工具)
+### 管理員模式 (61 個基本工具 + 18 個 mail_read 工具)
 
 可完整使用所有 Zimbra 管理工具。信件讀取工具需要 `ZIMBRA_ENABLE_MAIL_READ=true`。
 
@@ -338,7 +338,7 @@ python3 mcp_zimbra.py --transport streamable-http --host 0.0.0.0 --port 8000 --a
 | 工具 | 說明 |
 |------|-------------|
 | `getQueueStat` | 依伺服器取得郵件佇列統計 |
-| `getQueueList` | 列出郵件佇列中的郵件 |
+| `getQueueList` | 列出郵件佇列中的郵件 (寄件者、收件者、原因) |
 | `searchMailQueue` | 依寄件者或收件者搜尋郵件佇列 |
 
 ### 統計 (2 個工具)
@@ -354,19 +354,19 @@ python3 mcp_zimbra.py --transport streamable-http --host 0.0.0.0 --port 8000 --a
 |------|-------------|
 | `getServerList` | 取得所有 Zimbra 伺服器清單 |
 | `getServerStatus` | 取得伺服器的即時服務狀態 |
-| `getActiveSessions` | **⚡ 新增**：取得目前登入中的使用者 (SOAP／IMAP／管理工作階段) |
+| `getActiveSessions` | 依協定統計工作階段 (SOAP／網頁／手機、IMAP、POP3、管理)；可列出明細、依帳號彙整 |
 | `getDomainList` | 取得所有郵件網域清單 |
 | `getDomainInfo` | 取得網域詳細資訊 |
 | `getCOSList` | 取得服務等級 (Class of Service) 定義清單 |
 | `getCOSInfo` | 取得 COS 詳細資訊，支援以正規表示式篩選屬性與分頁 |
 | `countAccountByCOS` | **⚡ 新增**：依 COS 統計帳號數 |
-| `getVersionInfo` | **⚡ 新增**：查詢 Zimbra 版本資訊 |
+| `getVersionInfo` | 信箱服務版本，加上實際安裝的版本與修補套件 (需主機端代理) |
 
 ### 權限 (3 個工具)
 
 | 工具 | 說明 |
 |------|-------------|
-| `getGrants` | **⚡ 新增**：查詢授予某個實體或由某個實體授予的權限 |
+| `getGrants` | 查詢目標上的授權；不帶名稱時列出所有網域／COS／伺服器、全域目標，或某個受權者在各處的授權 |
 | `checkRight` | **⚡ 新增**：檢查受權者對某個目標是否具有指定權限 |
 | `getDelegates` | **⚡ 新增**：查詢帳號的委派設定 |
 
@@ -378,7 +378,46 @@ python3 mcp_zimbra.py --transport streamable-http --host 0.0.0.0 --port 8000 --a
 | `getAllForwardings` | 列出所有設定郵件轉寄規則的帳號 |
 | `getAllOutOfOffice` | 列出所有啟用外出自動回覆的帳號 |
 | `getInactiveAccounts` | 列出閒置 N 天以上的帳號 |
-| `searchByAttribute` | 以通用 LDAP 篩選條件搜尋任意屬性 |
+| `searchByAttribute` | 以通用 LDAP 篩選條件搜尋。只比對存在項目本身的值；有 COS 符合時會警告 (繼承的值查不到) |
+
+### 資安事件處理 (6 個工具，管理員)
+
+會修改資料的工具預設只試算，要帶 `confirm=true` 才執行；確認執行的變更都會寫進操作紀錄。
+
+| 工具 | 說明 |
+|------|-------------|
+| `endSessions` | 讓帳號在所有地方登出：所有 auth token 失效 (網頁、手機、API) |
+| `lockAccount` | 鎖定帳號 (可同時結束工作階段)；用 `unlockAccount` 解除 |
+| `setPasswordMustChange` | 強制下次登入改密碼 (網域走外部 LDAP／AD 時會提醒無效) |
+| `searchLoginHistory` | 從 `audit.log` 查登入成功、失敗、鎖定，含來源 IP、協定、用戶端，並依帳號／IP 統計 (需主機端代理)；沒有代理時改回目錄的鎖定資料 |
+| `auditPrivilegedAccounts` | 管理員帳號與管理群組、`adminLoginAs`／`loginAs` 授權、太久沒登入的管理員 |
+| `getEffectiveAttr` | 帳號某個設定實際生效的值，以及來自帳號、COS、網域還是全域 |
+
+### 跨信箱 (2 個工具，管理員 + mail_read)
+
+| 工具 | 說明 |
+|------|-------------|
+| `searchAllMailboxes` | 依 Message-ID、寄件者、主旨或查詢語法，在所有信箱找同一封信 (唯讀) |
+| `removeMessages` | 把這些信移到垃圾桶 (預設) 或永久刪除；先試算，`expected_count` 不符就中止 |
+
+### 伺服器管理 (9 個工具，管理員)
+
+| 工具 | 說明 |
+|------|-------------|
+| `getGlobalConfig` | 依正規表示式讀取全域設定 (機密值遮蔽) |
+| `getServerConfig` | 依正規表示式讀取伺服器設定，可選是否含繼承值 |
+| `getPatchLevel` | 實際安裝的版本 (`zmcontrol -v`)、修補套件、元件版本、修補紀錄 (需主機端代理) |
+| `getCertificateInfo` | 各服務的憑證：主體、SAN、簽發者、到期日、剩餘天數、是否一致 |
+| `queueAction` | 依 id、寄件者或收件者暫停／放行／重送／刪除佇列中的郵件 (試算) |
+| `getServerStats` | Java heap、連線數、快取、SOAP 延遲；主機負載、記憶體、磁碟 (需主機端代理) |
+| `getLicenseInfo` | Network Edition 授權類型、有效期、帳號上限與用量 |
+| `getBackupStatus` | Network Edition 備份：最近幾次的時間與結果、備份磁碟空間與位置 |
+| `getTwoFactorStatus` | 各帳號與 COS 的雙重驗證、有應用程式專用密碼的帳號 |
+
+> **主機端代理：** `searchLoginHistory`、`getPatchLevel`、憑證檔與主機負載／磁碟，來自郵件主機上的
+> jt_zmmsgtrace 2.4.3 以上版本 (`/api/audit`、`/api/hostinfo`、`/api/certs`)。jt_zmmsgtrace 的 API 金鑰
+> 還是預設值時，這幾個端點會拒絕回應：請在主機上設定 `JT_ZMMSGTRACE_API_KEY` (例如放在只有 root
+> 能讀的 systemd `EnvironmentFile`)。
 
 ### 信件搜尋 (12 個工具)
 
@@ -496,7 +535,7 @@ jt_zmmsgtrace 服務，而不是 Zimbra 的 SOAP API。
 | `clear_cache` | 清除所有快取的 API 回應 |
 | `cache_stats` | 取得快取使用統計 |
 
-**合計：管理員模式 62 個工具** (46 個基本 + 16 個 mail_read)：6 個帳號 + 3 個通訊群組 + 3 個郵件佇列 + 2 個統計 + 9 個系統 + 3 個權限 + 5 個批次稽核 + 12 個信件搜尋 (8 個† + saveDraft、listDrafts、deleteDraft、searchContacts) + 2 個信件整理† + 6 個行事曆與工作† + 1 個目錄 + 1 個進階通訊群組 + 3 個公用工具 + 6 個 jt_zmmsgtrace
+**合計：管理員模式 79 個工具** (61 個基本 + 18 個 mail_read)：6 個帳號 + 3 個通訊群組 + 3 個郵件佇列 + 2 個統計 + 9 個系統 + 3 個權限 + 5 個批次稽核 + 6 個資安事件處理 + 2 個跨信箱† + 9 個伺服器管理 + 12 個信件搜尋 (8 個† + saveDraft、listDrafts、deleteDraft、searchContacts) + 2 個信件整理† + 6 個行事曆與工作† + 1 個目錄 + 1 個進階通訊群組 + 3 個公用工具 + 6 個 jt_zmmsgtrace
 **合計：使用者模式 31 個工具** (15 個基本 + 16 個 mail_read)：12 個信件搜尋 + 2 個信件整理† + 6 個行事曆與工作† + 1 個目錄 + 3 個公用工具 + 1 個版本 + 6 個 jt_zmmsgtrace
 
 †信件讀取工具需要 `ZIMBRA_ENABLE_MAIL_READ=true`
@@ -620,7 +659,30 @@ export ZIMBRA_LOG_LEVEL=DEBUG
 
 ## 📜 版本紀錄
 
-### v1.15.0 (2026-12-04) - 目前版本
+### v1.16.0 (2026-12-06) - 目前版本
+
+**新功能：資安事件處理與管理工具；修正：七個管理工具**
+
+- 修正：
+  - `getActiveSessions` 永遠回 0。現在分協定統計，列出每個工作階段的建立與最後存取時間，
+    也能依帳號彙整。
+  - `getGrants` 沒帶 `target_name` 會 HTTP 500。現在會列出所有網域、COS 或伺服器，`global`
+    使用全域目標，或列出某個受權者在各處的授權。
+  - `getQueueList` 一律失敗、`searchMailQueue` 找不到東西卻回成功：佇列請求格式錯誤。
+  - `getMailboxStats` 伺服器名稱顯示 `N/A`。
+  - `getVersionInfo` 顯示 `@@BUILD_PLATFORM@@`，而且只有信箱服務的版本。現在加上實際安裝的
+    版本與修補套件 (需主機端代理)；建置主機改名為 `build_host`。
+  - `searchByAttribute` 在有 COS 符合條件時會警告：從 COS 繼承設定的帳號不會出現在結果裡。
+  - 管理 API 遇到 SOAP fault 會直接回報 Zimbra 的原因，不再重試三次後只剩 `500`。
+- 新增 17 個工具：`endSessions`、`lockAccount`、`setPasswordMustChange`、`searchLoginHistory`、
+  `auditPrivilegedAccounts`、`getEffectiveAttr`、`searchAllMailboxes`、`removeMessages`、
+  `getGlobalConfig`、`getServerConfig`、`getPatchLevel`、`getCertificateInfo`、`queueAction`、
+  `getServerStats`、`getLicenseInfo`、`getBackupStatus`、`getTwoFactorStatus`。
+- 會修改資料的工具預設只試算，要 `confirm=true` 才執行；不允許對伺服器自己登入用的帳號操作；
+  確認執行的變更都寫進操作紀錄。
+- 主機端資料需要 jt_zmmsgtrace 2.4.3 以上，並設定專屬的 API 金鑰。
+
+### v1.15.0 (2026-12-04)
 
 **新功能：修改與刪除草稿；修正：Zimbra 的錯誤原因被吃掉**
 

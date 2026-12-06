@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-MCP server for Zimbra Collaboration Suite - v1.15.0
+MCP server for Zimbra Collaboration Suite - v1.16.0
 ===============================================================================
 Author: Jason Cheng (co-created with Claude Code)
 License: MIT
 Repository: https://github.com/jasoncheng7115/jasontools-mcp
 Created: 2025-01-27
-Updated: 2026-12-04
+Updated: 2026-12-06
 
 Reference:
 This implementation follows design patterns from mcp_wazuh_sample.py
@@ -16,6 +16,38 @@ FastMCP-based Zimbra integration providing comprehensive email system monitoring
 and analysis capabilities through natural language interactions.
 
 Version History:
+- v1.16.0 (2026-12-06): FEATURE - security response and admin tools; FIX - five admin tools
+  - FIX getActiveSessions: always returned 0 (parsed element names that DumpSessionsResponse does
+    not use). Now per protocol counts, session list with created/last access, group by account.
+  - FIX getGrants: without target_name it failed with HTTP 500. Now lists every domain/cos/server,
+    uses the global target for "global", or one grantee's grants everywhere.
+  - FIX getMailboxStats: server name was "N/A".
+  - FIX getVersionInfo: drops "@@BUILD_PLATFORM@@"; the build host is build_host; adds the
+    installed release (zmcontrol -v) and patch packages from the host agent.
+  - FIX searchByAttribute: warns when a COS matches the filter, because accounts that inherit a
+    value from their COS are not returned (use getEffectiveAttr).
+  - FIX getQueueList / searchMailQueue: the queue request was malformed, so getQueueList always
+    failed and searchMailQueue reported success with no matches. Recipients come from the
+    queue item's "to" attribute.
+  - Admin SOAP faults return Zimbra's reason at once instead of three retries ending in "500".
+  - NEW searchAllMailboxes / removeMessages: find the same message in every mailbox by
+    Message-ID, sender, subject or query; remove = move to Trash (default) or delete for good.
+    Dry run unless confirm=true; expected_count aborts if the matches changed.
+  - NEW endSessions (invalidate all auth tokens), lockAccount, setPasswordMustChange: dry run
+    unless confirm=true; the account the server logs in with is refused.
+  - NEW searchLoginHistory: logins, failures, lockouts, client IP, protocol, user agent from
+    audit.log, with statistics by account/IP; directory lockout data as fallback.
+  - NEW auditPrivilegedAccounts: admin accounts and groups, adminLoginAs / loginAs grants,
+    admins without recent logins.
+  - NEW getEffectiveAttr (value in effect and where it comes from), getGlobalConfig and
+    getServerConfig (regex filter required, secrets redacted).
+  - NEW getPatchLevel, getCertificateInfo (expiry, SAN, same cert on all services),
+    queueAction (hold/release/requeue/delete, dry run), getServerStats (heap, connections,
+    host load/memory/disk).
+  - NEW Network Edition: getLicenseInfo, getBackupStatus, getTwoFactorStatus.
+  - Host data (audit.log, packages, disk) comes from jt_zmmsgtrace 2.4.3+ (/api/audit,
+    /api/hostinfo), which refuses those endpoints while its API key is the placeholder.
+  - All confirmed changes are written to the audit log.
 - v1.15.0 (2026-12-04): FEATURE - change and delete drafts; FIX - Zimbra error reasons were lost
   - saveDraft: draft_id replaces an existing draft in place (same id). Only drafts in the
     Drafts folder are accepted. The reply/forward link and the attachments carry over unless
@@ -302,7 +334,7 @@ Version History:
                        storage usage rankings, and enhanced queue monitoring
 - v1.0.0 (2025-01-27): Initial release with basic account, DL, server, and queue tools
 
-Features (49 tools admin / 18 tools user):
+Features (79 tools admin / 31 tools user, with mail read enabled):
 - Account management: info, quota, aliases, unlock, listing, counting
 - Distribution list: info, members, listing all DLs (static & dynamic)
 - Mail queue monitoring: statistics, listing, searching
@@ -806,7 +838,8 @@ setup_http_session()
 
 # ======================= Utility Functions =======================
 
-def query_zimbra_api(soap_body: str, enable_cache: bool = True) -> ET.Element:
+def query_zimbra_api(soap_body: str, enable_cache: bool = True, timeout: Optional[int] = None,
+                     attempts: Optional[int] = None) -> ET.Element:
     """Execute SOAP API request to Zimbra with caching and authentication"""
 
     cache_identifier = f"zimbra:{hashlib.md5(soap_body.encode()).hexdigest()}"
@@ -831,13 +864,19 @@ def query_zimbra_api(soap_body: str, enable_cache: bool = True) -> ET.Element:
     </soap:Body>
 </soap:Envelope>"""
 
-    for attempt in range(zimbra_config.retry_attempts):
+    max_attempts = attempts or zimbra_config.retry_attempts
+    for attempt in range(max_attempts):
         try:
             response = http_session.post(
                 zimbra_config.admin_url,
                 data=soap_request,
-                timeout=zimbra_config.request_timeout
+                timeout=timeout or zimbra_config.request_timeout
             )
+            # SOAP faults come back as HTTP 500: hand the fault to parse_zimbra_response so the
+            # caller sees Zimbra's reason. Not cached; auth faults still go through the retry.
+            if (response.status_code == 500 and "Fault" in response.text
+                    and "service.AUTH_" not in response.text):
+                return ET.fromstring(response.text)
             response.raise_for_status()
 
             root = ET.fromstring(response.text)
@@ -854,7 +893,7 @@ def query_zimbra_api(soap_body: str, enable_cache: bool = True) -> ET.Element:
                 token_expiry = None
                 logger.warning("Token expired or invalid, will get new token on retry")
 
-            if attempt < zimbra_config.retry_attempts - 1:
+            if attempt < max_attempts - 1:
                 backoff_delay = 1.0 * (2 ** attempt)
                 logger.warning(f"Request failed (attempt {attempt + 1}): {req_error}")
                 logger.warning(f"Retrying after {backoff_delay}s...")
@@ -1128,7 +1167,25 @@ USAGE_HINTS = {
     "health_check": "Use getServerStatus for per-server service details.",
     "clear_cache": "Cache auto-expires. Use this only when fresh data is critical.",
     "cache_stats": "Shows hit/miss ratio and entry count.",
-    "getVersionInfo": "Shows Zimbra server version and build info.",
+    "getVersionInfo": "installed_release is the patch level actually installed; use getPatchLevel for details.",
+    # Security response (v1.16.0)
+    "searchAllMailboxes": "To remove the hits, call removeMessages with the same filters (dry run first).",
+    "removeMessages": "Dry run first; then confirm=true with expected_count from the dry run.",
+    "endSessions": "Also change the password: open IMAP/POP connections and app passwords are not affected.",
+    "lockAccount": "Undo with unlockAccount. Mail is still delivered to a locked account.",
+    "setPasswordMustChange": "No effect when the domain authenticates against external LDAP/AD.",
+    "searchLoginHistory": "Use result='failed' and the failed_by_ip stats to spot password guessing.",
+    "auditPrivilegedAccounts": "Review login_as_grants and admins with no recent login.",
+    "getEffectiveAttr": "source tells whether the value is set on the account or inherited from the COS.",
+    "getGlobalConfig": "Narrow attr_filter; secrets are redacted.",
+    "getServerConfig": "include_inherited=false shows only values set on the server itself.",
+    "getPatchLevel": "Compare release with the latest Zimbra patch notes.",
+    "getCertificateInfo": "days_left under warn_days is listed in warnings.",
+    "queueAction": "Dry run first; use getQueueList / searchMailQueue to find queue ids.",
+    "getServerStats": "Use stat_filter='.*' to see every server statistic.",
+    "getLicenseInfo": "Check DaysUntilLicenseExpiry and the AccountsLimit usage.",
+    "getBackupStatus": "No backups may mean backups are done outside Zimbra (VM snapshots).",
+    "getTwoFactorStatus": "App-specific passwords bypass 2FA; review accounts_with_app_passwords.",
 }
 
 def tool_response(data: Any, tool_name: str = None, cls=None) -> str:
@@ -2492,109 +2549,6 @@ def getServerStatus(server_name: Optional[str] = None, summary: bool = True) -> 
             "message": f"Failed to get server status: {str(e)}"
         })
 
-@admin_only_tool()
-def getActiveSessions(list_sessions: bool = False, group_by_account: bool = False) -> str:
-    """Get currently active user sessions (SOAP, IMAP, POP3, admin) for monitoring.
-
-    Args:
-        list_sessions: Return detailed session list. Default: false (counts only, faster).
-        group_by_account: Group sessions by user account. Default: false.
-    """
-    logger.info(f"Getting active sessions (list={list_sessions}, group={group_by_account})")
-
-    try:
-        # Build SOAP request
-        list_attr = 'listSessions="1"' if list_sessions else ''
-        group_attr = 'groupByAccount="1"' if group_by_account else ''
-
-        soap_body = f"""
-        <DumpSessionsRequest xmlns="urn:zimbraAdmin" {list_attr} {group_attr}/>
-        """
-
-        root = query_zimbra_api(soap_body, enable_cache=False)  # Don't cache - real-time data
-        parse_zimbra_response(root)
-
-        ns = {'zimbra': 'urn:zimbraAdmin'}
-
-        # Parse session counts
-        response_elem = root.find('.//zimbra:DumpSessionsResponse', ns)
-
-        summary = {
-            "total_sessions": 0,
-            "soap_sessions": 0,
-            "imap_sessions": 0,
-            "pop3_sessions": 0,
-            "admin_sessions": 0
-        }
-
-        if response_elem is not None:
-            # Parse different session types
-            for session_type in ['soap', 'imap', 'pop3', 'admin']:
-                elem = response_elem.find(f'.//zimbra:{session_type}Session', ns)
-                if elem is not None:
-                    count = int(elem.get('activeAccounts', 0))
-                    summary[f"{session_type}_sessions"] = count
-                    summary["total_sessions"] += count
-                    logger.debug(f"{session_type} sessions: {count}")
-
-        result = {
-            "status": "success",
-            "summary": summary
-        }
-
-        # Parse detailed session list if requested
-        if list_sessions:
-            sessions = []
-
-            # Parse SOAP sessions
-            for soap_elem in root.findall('.//zimbra:soapSession/zimbra:zid', ns):
-                session = {
-                    "account": soap_elem.get('name', 'N/A'),
-                    "protocol": "SOAP",
-                    "session_count": int(soap_elem.get('activeCount', 1))
-                }
-                sessions.append(session)
-
-            # Parse IMAP sessions
-            for imap_elem in root.findall('.//zimbra:imapSession/zimbra:zid', ns):
-                session = {
-                    "account": imap_elem.get('name', 'N/A'),
-                    "protocol": "IMAP",
-                    "session_count": int(imap_elem.get('activeCount', 1))
-                }
-                sessions.append(session)
-
-            # Parse Admin sessions
-            for admin_elem in root.findall('.//zimbra:adminSession/zimbra:zid', ns):
-                session = {
-                    "account": admin_elem.get('name', 'N/A'),
-                    "protocol": "Admin",
-                    "session_count": int(admin_elem.get('activeCount', 1))
-                }
-                sessions.append(session)
-
-            result["sessions"] = sessions
-            result["session_detail_count"] = len(sessions)
-
-            # Create display message
-            if sessions:
-                display_msg = f"Showing {len(sessions)} active users ({summary['total_sessions']} total sessions)"
-            else:
-                display_msg = "No active sessions currently"
-
-            result["display_message"] = display_msg
-
-        return tool_response(result)
-
-    except Exception as e:
-        logger.error(f"Failed to get active sessions: {e}")
-        import traceback
-        logger.debug(traceback.format_exc())
-        return tool_response({
-            "status": "error",
-            "message": f"Failed to get active sessions: {str(e)}"
-        })
-
 # ------------------- Domain & COS -------------------
 
 @admin_only_tool()
@@ -3033,8 +2987,9 @@ def getQueueList(server_name: str,
     try:
         soap_body = f"""
         <GetMailQueueRequest xmlns="urn:zimbraAdmin">
-            <server name="{server_name}"/>
-            <queue name="{queue_name}" scan="1"/>
+            <server name="{server_name}">
+                <queue name="{queue_name}" scan="1" wait="5"><query limit="5000" offset="0"/></queue>
+            </server>
         </GetMailQueueRequest>
         """
 
@@ -3062,6 +3017,9 @@ def getQueueList(server_name: str,
                         "reason": recipient_elem.text or 'N/A'
                     }
                     message_info["recipients"].append(recipient_info)
+                if not message_info["recipients"] and qi_elem.get('to'):
+                    message_info["recipients"] = [{"address": a.strip(), "reason": qi_elem.get('reason') or 'N/A'}
+                                                  for a in qi_elem.get('to').split(',') if a.strip()]
 
                 all_messages.append(message_info)
 
@@ -3119,13 +3077,15 @@ def searchMailQueue(server_name: str,
 
         ns = {'zimbra': 'urn:zimbraAdmin'}
         all_messages = []
+        queue_errors = []
 
         for q_name in queues_to_search:
             try:
                 soap_body = f"""
                 <GetMailQueueRequest xmlns="urn:zimbraAdmin">
-                    <server name="{server_name}"/>
-                    <queue name="{q_name}" scan="1"/>
+                    <server name="{server_name}">
+                        <queue name="{q_name}" scan="1" wait="5"><query limit="5000" offset="0"/></queue>
+                    </server>
                 </GetMailQueueRequest>
                 """
 
@@ -3149,11 +3109,15 @@ def searchMailQueue(server_name: str,
                             "address": recipient_elem.get('addr', 'N/A'),
                             "error": recipient_elem.text or 'N/A'
                         })
+                    if not message_info["recipients"] and qi_elem.get('to'):
+                        message_info["recipients"] = [{"address": a.strip(), "error": qi_elem.get('reason') or 'N/A'}
+                                                      for a in qi_elem.get('to').split(',') if a.strip()]
 
                     all_messages.append(message_info)
 
             except Exception as q_error:
                 logger.warning(f"Failed to query queue '{q_name}': {q_error}")
+                queue_errors.append(f"{q_name}: {q_error}")
 
         # Filter messages on client side based on search query
         matches = []
@@ -3178,8 +3142,12 @@ def searchMailQueue(server_name: str,
         # Apply limit
         matches = matches[:limit]
 
+        if queue_errors and len(queue_errors) == len(queues_to_search):
+            return tool_response({"status": "error", "message": "Could not read any queue: " + "; ".join(queue_errors)})
+
         return tool_response({
             "status": "success",
+            "queue_errors": queue_errors or None,
             "server": server_name,
             "search_query": search_query,
             "queue_name": queue_name or "all",
@@ -3227,17 +3195,22 @@ def getMailboxStats(server_name: Optional[str] = None) -> str:
         servers_stats = []
         for stats_elem in stats_elems:
             server_stat = {
-                "name": stats_elem.get('name', 'N/A'),
+                "name": stats_elem.get('name') or _mailbox_stats_server(),
                 "mailbox_count": int(stats_elem.get('numMboxes', 0)),
                 "total_size_bytes": int(stats_elem.get('totalSize', 0))
             }
             servers_stats.append(server_stat)
 
-        return tool_response({
+        result = {
             "status": "success",
             "servers": servers_stats,
-            "total_servers": len(servers_stats)
-        })
+            "total_servers": len(servers_stats),
+            "note": "Zimbra reports these totals for the mailbox server that answered the admin request."
+        }
+        if server_name and servers_stats and servers_stats[0]["name"].lower() != server_name.lower():
+            result["warning"] = (f"Asked for {server_name}, but the numbers are from {servers_stats[0]['name']}; "
+                                 "point the admin URL at the other server to read its totals.")
+        return tool_response(result)
 
     except Exception as e:
         logger.error(f"Failed to get mailbox stats: {e}")
@@ -3750,8 +3723,7 @@ def cache_stats() -> str:
 
 # ------------------- Rights & Permissions -------------------
 
-@admin_only_tool()
-def getGrants(target_type: str = "account",
+def _getGrants_single(target_type: str = "account",
               target_name: Optional[str] = None,
               grantee_type: Optional[str] = None,
               grantee_name: Optional[str] = None) -> str:
@@ -3769,13 +3741,15 @@ def getGrants(target_type: str = "account",
         # Build target specification (target_name is required for a valid target element)
         if target_name:
             target_spec = f'<target type="{target_type}" by="name">{target_name}</target>'
+        elif target_type in ("global", "config"):
+            target_spec = '<target type="global"/>'
         else:
             target_spec = ""
 
         # Build grantee specification if provided
         grantee_spec = ""
-        if grantee_name and grantee_type:
-            grantee_spec = f'<grantee type="{grantee_type}" by="name">{grantee_name}</grantee>'
+        if grantee_name:
+            grantee_spec = f'<grantee type="{grantee_type or "usr"}" by="name">{grantee_name}</grantee>'
         elif grantee_type:
             grantee_spec = f'<grantee type="{grantee_type}"/>'
 
@@ -4427,7 +4401,7 @@ def searchByAttribute(query: str,
     """Search directory using custom LDAP filter to find accounts or groups matching specific attribute conditions.
 
     Args:
-        query: LDAP filter expression. Examples: "(zimbraAccountStatus=locked)", "(|(zimbraAccountStatus=locked)(zimbraAccountStatus=lockout))", "(zimbraMailHost=mail1.example.com)", "(zimbraMailTransport=*relay*)".
+        query: LDAP filter expression. Only values stored on the entry itself match: accounts that inherit a value from their COS are NOT found (the result lists COS matching the filter; use getEffectiveAttr per account). Examples: "(zimbraAccountStatus=locked)", "(|(zimbraAccountStatus=locked)(zimbraAccountStatus=lockout))", "(zimbraMailHost=mail1.example.com)", "(zimbraMailTransport=*relay*)".
         domain: Filter by domain. Example: "example.com". Default: all domains.
         extra_attrs: Comma-separated attribute names to include in results beyond the defaults. Example: "zimbraNotes,zimbraMailQuota,description". Default: none (only common fields returned).
         search_type: Entry type. Values: "accounts", "distributionlists", "aliases", "resources", "all". Default: "accounts".
@@ -4537,6 +4511,7 @@ def searchByAttribute(query: str,
             "offset": offset,
             "limit": limit,
             "query": query,
+            **(_cos_inheritance_check(query) if search_type in ("accounts", "all") else {}),
             "display_message": f"Found {len(results)} results for LDAP filter: {query}"
                               + (f" (domain: {domain})" if domain else "")
                               + (f" - more results available, use offset={offset + limit}" if has_more else "")
@@ -7815,18 +7790,33 @@ def getVersionInfo() -> str:
                 "version": info_elem.get('version'),
                 "release": info_elem.get('release'),
                 "build_date": info_elem.get('buildDate'),
-                "host": info_elem.get('host'),
+                "build_host": info_elem.get('host'),
                 "platform": info_elem.get('platform'),
+                "edition": info_elem.get('type'),
                 "major_version": info_elem.get('majorversion'),
                 "minor_version": info_elem.get('minorversion'),
                 "micro_version": info_elem.get('microversion')
             }
 
-        return tool_response({
+        # drop build placeholders such as platform="@@BUILD_PLATFORM@@"
+        version_info = {k: v for k, v in version_info.items() if v and not str(v).startswith('@@')}
+        result = {
             "status": "success",
             "version_info": version_info,
+            "note": "This is the mailbox service (mailboxd) build. Patches for proxy, MTA or LDAP can be "
+                    "newer; installed_release / getPatchLevel show the installed patch level.",
             "display_message": f"Zimbra {version_info.get('version', 'Unknown')} ({version_info.get('release', 'Unknown')})"
-        })
+        }
+        try:
+            h = _host_api("hostinfo", timeout=20)
+            result["installed_release"] = h.get("zmcontrol_version")
+            result["patch_packages"] = h.get("patch_packages")
+            if h.get("zmcontrol_version"):
+                result["display_message"] += f"; installed: {h.get('zmcontrol_version')}"
+        except Exception as e:
+            result["installed_release"] = None
+            result["installed_release_error"] = str(e)[:200]
+        return tool_response(result)
 
     except Exception as e:
         logger.error(f"Failed to get version info: {e}")
@@ -7834,6 +7824,1297 @@ def getVersionInfo() -> str:
             "status": "error",
             "message": f"Failed to get version info: {str(e)}"
         })
+
+
+# ======================= v1.16.0: security response and admin tools =======================
+# Write tools here (removeMessages, endSessions, lockAccount, setPasswordMustChange,
+# queueAction) are dry runs unless confirm=true, and every confirmed change is written to
+# the audit log. Tools that need the mail host (searchLoginHistory, getPatchLevel and the
+# host part of getServerStats) use jt_zmmsgtrace's /api/audit and /api/hostinfo.
+
+_NS_ADMIN = 'urn:zimbraAdmin'
+_A = '{urn:zimbraAdmin}'
+_M = '{urn:zimbraMail}'
+
+# Attributes whose values are never returned (keys, hashes, secrets)
+_SECRET_ATTR_RE = re.compile(r'(password|passwd|key|secret|signature|credentials?|scratchcodes|keystore)$'
+                             r'|privatekey|secret', re.I)
+
+
+def admin_mail_tool():
+    """Registers a tool only in admin mode with mail read enabled (it opens other mailboxes)."""
+    def decorator(func):
+        if zimbra_config.auth_mode == "admin" and zimbra_config.enable_mail_read:
+            return _tool()(func)
+        return func
+    return decorator
+
+
+def _admin(soap_body: str, timeout: Optional[int] = None, attempts: Optional[int] = None) -> ET.Element:
+    """Uncached admin SOAP call; raises with Zimbra's reason on a fault."""
+    root = query_zimbra_api(soap_body, enable_cache=False, timeout=timeout, attempts=attempts)
+    parse_zimbra_response(root)
+    return root
+
+
+def _attrs_multi(elem) -> Dict[str, Any]:
+    """<a n=..> children -> {name: value or [values]} (keeps multi-valued attributes)."""
+    out: Dict[str, Any] = {}
+    for a in elem.findall(f'{_A}a'):
+        n = a.get('n')
+        if not n:
+            continue
+        v = a.text or ''
+        if n in out:
+            out[n] = out[n] if isinstance(out[n], list) else [out[n]]
+            out[n].append(v)
+        else:
+            out[n] = v
+    return out
+
+
+def _redact(attrs: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: ('<redacted>' if _SECRET_ATTR_RE.search(k) and v not in ('', None, 'TRUE', 'FALSE') else v)
+            for k, v in attrs.items()}
+
+
+def _as_list(v) -> list:
+    if v is None or v == '':
+        return []
+    return v if isinstance(v, list) else [v]
+
+
+def _get_account_raw(email: str, attrs: Optional[str] = None, apply_cos: bool = True):
+    """(id, name, attrs dict) of an account. attrs: comma-separated names or None for all."""
+    attrs_attr = f' attrs="{_xml_text(attrs)}"' if attrs else ''
+    root = _admin(f"""
+        <GetAccountRequest xmlns="urn:zimbraAdmin" applyCos="{1 if apply_cos else 0}"{attrs_attr}>
+            <account by="name">{_xml_text(email)}</account>
+        </GetAccountRequest>""")
+    acct = root.find(f'.//{_A}account')
+    if acct is None:
+        raise Exception(f"Account not found: {email}")
+    return acct.get('id'), acct.get('name'), _attrs_multi(acct)
+
+
+def _is_mcp_admin(email: str) -> bool:
+    """The account this server logs in with: locking or logging it out would cut the tool off."""
+    me = (zimbra_config.admin_user or '').strip().lower()
+    e = (email or '').strip().lower()
+    if not me:
+        return False
+    return e == me or ('@' not in me and e.split('@')[0] == me)
+
+
+def _ms_iso(ms) -> Optional[str]:
+    try:
+        return datetime.fromtimestamp(int(ms) / 1000).isoformat(timespec='seconds')
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def _ldap_time_iso(v) -> Optional[str]:
+    t = _parse_zimbra_time(v)
+    return t.astimezone().isoformat(timespec='seconds') if t else None
+
+
+def _all_servers(service: Optional[str] = None) -> List[Dict[str, str]]:
+    """[{name, id}] of servers, optionally only those running `service` (mailbox, mta, proxy...)."""
+    svc = f' service="{service}"' if service else ''
+    root = query_zimbra_api(f'<GetAllServersRequest xmlns="urn:zimbraAdmin"{svc}/>')
+    parse_zimbra_response(root)
+    return [{"name": s.get('name'), "id": s.get('id')} for s in root.findall(f'.//{_A}server')]
+
+
+def _resolve_server(server_name: Optional[str], service: Optional[str] = None) -> Dict[str, str]:
+    servers = _all_servers(service)
+    if server_name:
+        for s in servers:
+            if s["name"].lower() == server_name.lower():
+                return s
+        raise Exception(f"Server not found: {server_name}. Known: {', '.join(s['name'] for s in servers)}")
+    if not servers:
+        raise Exception("No servers found")
+    admin_host = (urlparse(zimbra_config.admin_url or '').hostname or '').lower()
+    for s in servers:
+        if s["name"].lower() == admin_host:
+            return s
+    return servers[0]
+
+
+def _account_session_counts(names: Optional[set] = None) -> Dict[str, Dict[str, int]]:
+    """{account: {protocol: sessions}} from DumpSessionsRequest."""
+    root = _admin('<DumpSessionsRequest xmlns="urn:zimbraAdmin" listSessions="1"/>')
+    resp = root.find(f'.//{_A}DumpSessionsResponse')
+    out: Dict[str, Dict[str, int]] = {}
+    if resp is None:
+        return out
+    for typ in resp:
+        proto = typ.tag.replace(_A, '')
+        for s in typ.iter(f'{_A}s'):
+            name = s.get('name') or ''
+            if names is None or name.lower() in names:
+                out.setdefault(name, {}).setdefault(proto, 0)
+                out[name][proto] += 1
+    return out
+
+
+# ------------------- host agent (jt_zmmsgtrace) -------------------
+
+def _host_api(path: str, params: Optional[Dict[str, Any]] = None, timeout: Optional[int] = None) -> Dict[str, Any]:
+    """GET jt_zmmsgtrace /api/<path>. Raises a readable error when the host agent is missing."""
+    if not zimbra_config.jt_zmmsgtrace_base_url or not zimbra_config.jt_zmmsgtrace_api_key:
+        raise Exception("Host agent not configured: set JT_ZMMSGTRACE_URL / JT_ZMMSGTRACE_PORT / "
+                        "JT_ZMMSGTRACE_API_KEY (jt_zmmsgtrace 2.4.3 or later on the mail server)")
+    url = f"{zimbra_config.jt_zmmsgtrace_base_url}/api/{path}"
+    try:
+        r = http_session.get(url, params={k: v for k, v in (params or {}).items() if v not in (None, '')},
+                             headers={"Authorization": f"Bearer {zimbra_config.jt_zmmsgtrace_api_key}",
+                                      "Accept": "application/json"},
+                             timeout=timeout or max(zimbra_config.request_timeout, 60))
+    except requests.exceptions.RequestException as e:
+        raise Exception(f"Host agent unreachable ({url}): {e}")
+    if r.status_code == 404:
+        raise Exception("Host agent too old: /api/" + path + " needs jt_zmmsgtrace 2.4.3 or later")
+    try:
+        data = r.json()
+    except ValueError:
+        if r.status_code == 200:
+            raise Exception(f"Host agent too old: /api/{path} needs jt_zmmsgtrace 2.4.3 or later")
+        raise Exception(f"Host agent returned HTTP {r.status_code} without JSON")
+    if r.status_code != 200 or not data.get('success'):
+        raise Exception(f"Host agent error (HTTP {r.status_code}): {data.get('message') or data.get('error')}")
+    return data.get('data') or {}
+
+
+# ======================= A. fixes: sessions =======================
+
+@admin_only_tool()
+def getActiveSessions(list_sessions: bool = False, group_by_account: bool = False) -> str:
+    """Get currently active sessions (SOAP/web/ActiveSync, IMAP, POP3, admin) for monitoring.
+
+    Args:
+        list_sessions: Return each session (account, protocol, created, last access). Default: false (counts only).
+        group_by_account: Group sessions by account with per-protocol counts. Default: false.
+    """
+    try:
+        root = _admin('<DumpSessionsRequest xmlns="urn:zimbraAdmin" listSessions="1"/>')
+        resp = root.find(f'.//{_A}DumpSessionsResponse')
+        summary = {"total_sessions": int(resp.get('activeSessions', 0)) if resp is not None else 0}
+        sessions = []
+        if resp is not None:
+            for typ in resp:
+                proto = typ.tag.replace(_A, '')
+                summary[f"{proto}_sessions"] = int(typ.get('activeSessions', 0))
+                summary[f"{proto}_accounts"] = int(typ.get('activeAccounts', 0))
+                for s in typ.iter(f'{_A}s'):
+                    sessions.append({"account": s.get('name'), "protocol": proto, "session_id": s.get('sid'),
+                                     "created": _ms_iso(s.get('cd')), "last_access": _ms_iso(s.get('ld'))})
+        result = {"status": "success", "summary": summary,
+                  "note": "soap = web client, mobile (ActiveSync) and API sessions; admin = admin console/API."}
+        if group_by_account:
+            grouped: Dict[str, Dict[str, Any]] = {}
+            for s in sessions:
+                g = grouped.setdefault(s["account"], {"account": s["account"], "sessions": 0, "by_protocol": {},
+                                                      "last_access": None})
+                g["sessions"] += 1
+                g["by_protocol"][s["protocol"]] = g["by_protocol"].get(s["protocol"], 0) + 1
+                if s["last_access"] and (not g["last_access"] or s["last_access"] > g["last_access"]):
+                    g["last_access"] = s["last_access"]
+            result["accounts"] = sorted(grouped.values(), key=lambda g: -g["sessions"])
+        if list_sessions:
+            result["sessions"] = sorted(sessions, key=lambda s: s["last_access"] or '', reverse=True)
+        result["display_message"] = (f"{summary['total_sessions']} active sessions: " +
+                                     ", ".join(f"{k.replace('_sessions', '')} {v}" for k, v in summary.items()
+                                               if k.endswith('_sessions') and k != 'total_sessions'))
+        return tool_response(result)
+    except Exception as e:
+        logger.error(f"Failed to get active sessions: {e}")
+        return tool_response({"status": "error", "message": f"Failed to get active sessions: {e}"})
+
+
+# ======================= B1. cross-mailbox search / removal =======================
+
+_SYSTEM_ACCOUNT_FILTER = "(!(zimbraIsSystemResource=TRUE))(!(zimbraIsSystemAccount=TRUE))"
+
+
+def _mailbox_accounts(domain: Optional[str], accounts: Optional[Union[str, List[str]]], max_accounts: int) -> List[str]:
+    if accounts:
+        lst = [a.strip() for a in (accounts.split(',') if isinstance(accounts, str) else accounts) if a and a.strip()]
+        return lst[:max_accounts]
+    dom = f'<domain by="name">{_xml_text(domain)}</domain>' if domain else ''
+    root = _admin(f"""
+        <SearchDirectoryRequest xmlns="urn:zimbraAdmin" types="accounts" limit="{max_accounts}" attrs="zimbraAccountStatus">
+            {dom}<query><![CDATA[(&{_SYSTEM_ACCOUNT_FILTER})]]></query>
+        </SearchDirectoryRequest>""")
+    names = [a.get('name') for a in root.findall(f'.//{_A}account')]
+    return [n for n in names if n and not n.lower().startswith(('galsync', 'spam.', 'ham.', 'virus-quarantine'))]
+
+
+def _build_mail_query(query: Optional[str], message_id: Optional[str], sender: Optional[str],
+                      subject: Optional[str], include_trash_junk: bool) -> str:
+    parts = []
+    if query:
+        parts.append(f"({query})")
+    if message_id:
+        mid = message_id.strip()
+        if not mid.startswith('<'):
+            mid = f"<{mid}>"
+        parts.append(f'msgid:"{mid}"')
+    if sender:
+        parts.append(f'from:"{sender}"')
+    if subject:
+        parts.append(f'subject:"{subject}"')
+    if not parts:
+        raise Exception("Give at least one of query, message_id, sender, subject")
+    if include_trash_junk:
+        parts.append("is:anywhere")
+    return " ".join(parts)
+
+
+def _search_mailboxes(mail_query: str, accounts: List[str], per_account_limit: int):
+    hits, errors = [], []
+    for acct in accounts:
+        try:
+            root = query_zimbra_mail_api(f"""
+                <SearchRequest xmlns="urn:zimbraMail" types="message" limit="{per_account_limit}" sortBy="dateDesc">
+                    <query><![CDATA[{mail_query}]]></query>
+                </SearchRequest>""", acct)
+            parse_zimbra_response(root, namespace="urn:zimbraMail")
+            for m in root.findall(f'.//{_M}m'):
+                frm = [e.get('a') for e in m.findall(f'{_M}e') if e.get('t') == 'f']
+                su = m.find(f'{_M}su')
+                hits.append({"account": acct, "id": m.get('id'), "folder_id": m.get('l'),
+                             "subject": su.text if su is not None else '', "from": frm[0] if frm else None,
+                             "date": _ms_iso(m.get('d')), "size_bytes": int(m.get('s') or 0)})
+        except Exception as e:
+            errors.append({"account": acct, "error": str(e)[:200]})
+    return hits, errors
+
+
+@admin_mail_tool()
+def searchAllMailboxes(query: Optional[str] = None,
+                       message_id: Optional[str] = None,
+                       sender: Optional[str] = None,
+                       subject: Optional[str] = None,
+                       domain: Optional[str] = None,
+                       accounts: Optional[Union[str, List[str]]] = None,
+                       include_trash_junk: bool = True,
+                       max_accounts: int = 500,
+                       per_account_limit: int = 50) -> str:
+    """Find the same message (e.g. a phishing mail or malicious invitation) in every mailbox. Read only.
+
+    Args:
+        query: Zimbra search syntax, ANDed with the other filters. Example: 'from:bad@example.net has:attachment after:2026/12/01'.
+        message_id: Message-ID header, with or without <>. Most precise way to find one message everywhere.
+        sender: Sender address or domain. Example: "bad@example.net".
+        subject: Subject phrase. Example: "Invoice overdue".
+        domain: Only accounts of this domain. Default: all domains.
+        accounts: Only these accounts (comma-separated or list). Default: all non-system accounts.
+        include_trash_junk: Also search Trash and Junk. Default: true.
+        max_accounts: Max mailboxes to search. Default: 500.
+        per_account_limit: Max hits per mailbox. Default: 50.
+    """
+    try:
+        mq = _build_mail_query(query, message_id, sender, subject, include_trash_junk)
+        accts = _mailbox_accounts(domain, accounts, max(1, min(max_accounts, 5000)))
+        hits, errors = _search_mailboxes(mq, accts, max(1, min(per_account_limit, 500)))
+        per_acct: Dict[str, int] = {}
+        for h in hits:
+            per_acct[h["account"]] = per_acct.get(h["account"], 0) + 1
+        return tool_response({
+            "status": "success", "zimbra_query": mq, "mailboxes_searched": len(accts),
+            "mailboxes_with_hits": len(per_acct), "total_hits": len(hits), "hits_per_account": per_acct,
+            "hits": hits[:500], "truncated": len(hits) > 500, "errors": errors or None,
+            "display_message": f"{len(hits)} message(s) in {len(per_acct)} of {len(accts)} mailboxes"})
+    except Exception as e:
+        return tool_response({"status": "error", "message": f"searchAllMailboxes failed: {e}"})
+
+
+@admin_mail_tool()
+def removeMessages(query: Optional[str] = None,
+                   message_id: Optional[str] = None,
+                   sender: Optional[str] = None,
+                   subject: Optional[str] = None,
+                   domain: Optional[str] = None,
+                   accounts: Optional[Union[str, List[str]]] = None,
+                   action: str = "trash",
+                   expected_count: Optional[int] = None,
+                   confirm: bool = False,
+                   max_messages: int = 500) -> str:
+    """Remove the same message from every mailbox (incident response). Dry run unless confirm=true.
+
+    Run once without confirm to see what matches, check the list, then call again with
+    confirm=true and expected_count set to the dry-run total (aborts if the matches changed).
+
+    Args:
+        query: Zimbra search syntax, ANDed with the other filters. Example: 'from:bad@example.net after:2026/12/01'.
+        message_id: Message-ID header, with or without <>. Preferred: matches exactly one message.
+        sender: Sender address or domain.
+        subject: Subject phrase.
+        domain: Only accounts of this domain. Default: all domains.
+        accounts: Only these accounts (comma-separated or list).
+        action: "trash" (move to Trash, recoverable, default) or "delete" (permanent, cannot be undone).
+        expected_count: Number of matches from the dry run; with confirm, abort if it differs.
+        confirm: true = really move/delete. Default: false (dry run).
+        max_messages: Refuse to act on more than this many messages. Default: 500.
+    """
+    try:
+        if action not in ("trash", "delete"):
+            return tool_response({"status": "error", "message": "action must be 'trash' or 'delete'"})
+        # Trash/Junk are searched too (is:anywhere); for "trash", messages already in Trash are skipped
+        mq = _build_mail_query(query, message_id, sender, subject, include_trash_junk=True)
+        accts = _mailbox_accounts(domain, accounts, 5000)
+        hits, errors = _search_mailboxes(mq, accts, 500)
+        if action == "trash":
+            hits = [h for h in hits if _folder_num(h["folder_id"] or '') != "3"]
+        if len(hits) > max_messages:
+            return tool_response({"status": "error", "total_hits": len(hits),
+                                  "message": f"{len(hits)} matches exceed max_messages={max_messages}; narrow the filter"})
+        summary = {"zimbra_query": mq, "action": action, "mailboxes_searched": len(accts),
+                   "total_hits": len(hits), "hits": hits, "errors": errors or None}
+        if not confirm:
+            return tool_response({"status": "success", "dry_run": True, **summary,
+                                  "next_step": f"Check the hits, then call again with confirm=true and expected_count={len(hits)}",
+                                  "display_message": f"Dry run: {len(hits)} message(s) would be "
+                                                     f"{'moved to Trash' if action == 'trash' else 'PERMANENTLY deleted'}"})
+        if expected_count is not None and expected_count != len(hits):
+            return tool_response({"status": "error", **summary,
+                                  "message": f"Matches changed: expected {expected_count}, found {len(hits)}. Nothing was done; run the dry run again."})
+        if errors:
+            return tool_response({"status": "error", **summary,
+                                  "message": "Some mailboxes could not be searched; nothing was done."})
+        by_acct: Dict[str, List[str]] = {}
+        for h in hits:
+            by_acct.setdefault(h["account"], []).append(h["id"])
+        done, failed = 0, []
+        for acct, ids in by_acct.items():
+            try:
+                root = query_zimbra_mail_api(f"""
+                    <MsgActionRequest xmlns="urn:zimbraMail">
+                        <action op="{action}" id="{','.join(ids)}"/>
+                    </MsgActionRequest>""", acct)
+                parse_zimbra_response(root, namespace="urn:zimbraMail")
+                done += len(ids)
+            except Exception as e:
+                failed.append({"account": acct, "ids": ids, "error": str(e)[:200]})
+        # verify: search again
+        after, _ = _search_mailboxes(mq, list(by_acct.keys()), 500)
+        if action == "trash":
+            after = [h for h in after if _folder_num(h["folder_id"] or '') != "3"]
+        _audit_write("removeMessages", ",".join(by_acct.keys())[:500],
+                     {"query": mq, "op": action, "requested": len(hits), "done": done,
+                      "remaining": len(after), "failed": failed or None,
+                      "messages": [{"account": h["account"], "id": h["id"], "subject": h["subject"][:120]} for h in hits]})
+        return tool_response({"status": "success" if not failed and not after else "partial",
+                              "action": action, "zimbra_query": mq, "processed": done,
+                              "still_matching": len(after), "failed": failed or None,
+                              "display_message": f"{done} message(s) {'moved to Trash' if action == 'trash' else 'permanently deleted'}"
+                                                 f" in {len(by_acct)} mailbox(es); {len(after)} still match"})
+    except Exception as e:
+        return tool_response({"status": "error", "message": f"removeMessages failed: {e}"})
+
+
+# ======================= B2/B3. sessions, lock, password =======================
+
+@admin_only_tool()
+def endSessions(email: str, confirm: bool = False) -> str:
+    """Log an account out everywhere: invalidates all its auth tokens (web, mobile, API). Dry run unless confirm=true.
+
+    Use when an account may be compromised. Change the password too: IMAP/POP connections that
+    are already open, and app-specific passwords, are not affected by token invalidation.
+
+    Args:
+        email: Account email address. Example: "user@example.com".
+        confirm: true = invalidate the tokens. Default: false (dry run, shows current sessions).
+    """
+    try:
+        if _is_mcp_admin(email):
+            return tool_response({"status": "error", "message": "Refusing: this is the account the MCP server logs in with."})
+        acct_id, name, attrs = _get_account_raw(email, "zimbraAuthTokenValidityValue,zimbraAccountStatus")
+        current = int(attrs.get("zimbraAuthTokenValidityValue") or 0)
+        sessions = _account_session_counts({name.lower()}).get(name, {})
+        if not confirm:
+            return tool_response({"status": "success", "dry_run": True, "account": name,
+                                  "active_sessions": sessions, "zimbraAuthTokenValidityValue": current,
+                                  "would_set": current + 1,
+                                  "display_message": f"Dry run: would invalidate all auth tokens of {name} "
+                                                     f"(sessions now: {sessions or 'none'}). Call again with confirm=true."})
+        _admin(f"""<ModifyAccountRequest xmlns="urn:zimbraAdmin"><id>{acct_id}</id>
+                   <a n="zimbraAuthTokenValidityValue">{current + 1}</a></ModifyAccountRequest>""")
+        _, _, after = _get_account_raw(email, "zimbraAuthTokenValidityValue")
+        ok = int(after.get("zimbraAuthTokenValidityValue") or 0) == current + 1
+        _audit_write("endSessions", name, {"validity_from": current, "validity_to": current + 1, "verified": ok})
+        return tool_response({"status": "success" if ok else "error", "account": name, "verified": ok,
+                              "sessions_before": sessions,
+                              "note": "Existing tokens are now rejected. Open IMAP/POP connections end when the client reconnects; "
+                                      "change the password (and revoke app-specific passwords) if the account is compromised.",
+                              "display_message": f"All auth tokens of {name} invalidated" if ok else "Change not confirmed on read-back"})
+    except Exception as e:
+        return tool_response({"status": "error", "message": f"endSessions failed: {e}"})
+
+
+@admin_only_tool()
+def lockAccount(email: str, end_sessions: bool = True, confirm: bool = False) -> str:
+    """Lock an account (zimbraAccountStatus=locked): it can no longer log in or receive logins. Dry run unless confirm=true.
+
+    Mail is still delivered to a locked account. Undo with unlockAccount.
+
+    Args:
+        email: Account email address. Example: "user@example.com".
+        end_sessions: Also invalidate its auth tokens so open web/mobile sessions end now. Default: true.
+        confirm: true = lock it. Default: false (dry run).
+    """
+    try:
+        if _is_mcp_admin(email):
+            return tool_response({"status": "error", "message": "Refusing: this is the account the MCP server logs in with."})
+        acct_id, name, attrs = _get_account_raw(
+            email, "zimbraAccountStatus,zimbraAuthTokenValidityValue,zimbraIsAdminAccount,zimbraIsDelegatedAdminAccount")
+        status = attrs.get("zimbraAccountStatus")
+        is_admin = "TRUE" in (attrs.get("zimbraIsAdminAccount"), attrs.get("zimbraIsDelegatedAdminAccount"))
+        if status == "locked":
+            return tool_response({"status": "skipped", "account": name, "current_status": status,
+                                  "message": "Account is already locked"})
+        if not confirm:
+            return tool_response({"status": "success", "dry_run": True, "account": name, "current_status": status,
+                                  "is_admin": is_admin, "would_set": "locked", "would_end_sessions": end_sessions,
+                                  "display_message": f"Dry run: would lock {name} (now {status})"
+                                                     + (" - this is an ADMIN account" if is_admin else "")
+                                                     + ". Call again with confirm=true."})
+        mods = '<a n="zimbraAccountStatus">locked</a>'
+        if end_sessions:
+            mods += f'<a n="zimbraAuthTokenValidityValue">{int(attrs.get("zimbraAuthTokenValidityValue") or 0) + 1}</a>'
+        _admin(f'<ModifyAccountRequest xmlns="urn:zimbraAdmin"><id>{acct_id}</id>{mods}</ModifyAccountRequest>')
+        _, _, after = _get_account_raw(email, "zimbraAccountStatus")
+        ok = after.get("zimbraAccountStatus") == "locked"
+        _audit_write("lockAccount", name, {"from": status, "end_sessions": end_sessions, "verified": ok})
+        return tool_response({"status": "success" if ok else "error", "account": name, "previous_status": status,
+                              "current_status": after.get("zimbraAccountStatus"), "sessions_ended": end_sessions,
+                              "display_message": f"{name} locked" if ok else "Lock not confirmed on read-back"})
+    except Exception as e:
+        return tool_response({"status": "error", "message": f"lockAccount failed: {e}"})
+
+
+@admin_only_tool()
+def setPasswordMustChange(email: str, must_change: bool = True, confirm: bool = False) -> str:
+    """Force (or stop forcing) a password change at the account's next login. Dry run unless confirm=true.
+
+    Has no effect when the domain authenticates against external LDAP/AD: the password is changed there.
+
+    Args:
+        email: Account email address. Example: "user@example.com".
+        must_change: true = must change at next login; false = clear the flag. Default: true.
+        confirm: true = apply. Default: false (dry run).
+    """
+    try:
+        acct_id, name, attrs = _get_account_raw(email, "zimbraPasswordMustChange")
+        current = (attrs.get("zimbraPasswordMustChange") or "FALSE").upper() == "TRUE"
+        warning = None
+        try:
+            droot = _admin(f'<GetDomainRequest xmlns="urn:zimbraAdmin" attrs="zimbraAuthMech">'
+                           f'<domain by="name">{_xml_text(name.split("@")[1])}</domain></GetDomainRequest>')
+            d = droot.find(f'.//{_A}domain')
+            mech = (_attrs_multi(d).get("zimbraAuthMech") if d is not None else '') or 'zimbra'
+            if mech.lower() != 'zimbra':
+                warning = (f"Authentication is '{mech}' (external): the password lives in the external directory, "
+                           "so this flag does not make the user change it there.")
+        except Exception:
+            pass
+        if current == must_change:
+            return tool_response({"status": "skipped", "account": name, "must_change": current,
+                                  "message": "Already set", "warning": warning})
+        if not confirm:
+            return tool_response({"status": "success", "dry_run": True, "account": name, "current": current,
+                                  "would_set": must_change, "warning": warning,
+                                  "display_message": f"Dry run: zimbraPasswordMustChange {current} -> {must_change}. Call again with confirm=true."})
+        _admin(f'<ModifyAccountRequest xmlns="urn:zimbraAdmin"><id>{acct_id}</id>'
+               f'<a n="zimbraPasswordMustChange">{"TRUE" if must_change else "FALSE"}</a></ModifyAccountRequest>')
+        _, _, after = _get_account_raw(email, "zimbraPasswordMustChange")
+        ok = ((after.get("zimbraPasswordMustChange") or "FALSE").upper() == "TRUE") == must_change
+        _audit_write("setPasswordMustChange", name, {"value": must_change, "verified": ok})
+        return tool_response({"status": "success" if ok else "error", "account": name, "must_change": must_change,
+                              "verified": ok, "warning": warning,
+                              "display_message": f"{name}: password change at next login = {must_change}"})
+    except Exception as e:
+        return tool_response({"status": "error", "message": f"setPasswordMustChange failed: {e}"})
+
+
+# ======================= B4. login history =======================
+
+@admin_only_tool()
+def searchLoginHistory(account: Optional[str] = None,
+                       ip: Optional[str] = None,
+                       result: str = "all",
+                       since_hours: int = 24,
+                       limit: int = 100) -> str:
+    """Login history from the mail server's audit log: successes, failures, lockouts, source IP, protocol, client.
+
+    Needs the host agent (jt_zmmsgtrace 2.4.3+). Without it, only the directory's lockout data
+    (recent failure times, lockout state, last login) is returned.
+
+    Args:
+        account: Account (substring). Example: "user@example.com". Default: all.
+        ip: Client IP (substring). Example: "203.0.113.7". Default: all.
+        result: "all", "failed" or "success". Default: "all".
+        since_hours: Look back this many hours. Default: 24. Max: 744 (31 days, limited by log retention).
+        limit: Max events returned (newest first); statistics cover all matches. Default: 100. Max: 2000.
+    """
+    out: Dict[str, Any] = {"status": "success"}
+    try:
+        data = _host_api("audit", {"account": account, "ip": ip, "result": result, "cmd": "Auth",
+                                   "since_hours": since_hours, "limit": limit})
+        out.update(source="audit.log", since_hours=data.get("since_hours"), stats=data.get("stats"),
+                   returned=data.get("returned"), has_more=data.get("has_more"), events=data.get("events"),
+                   log_files=data.get("files"))
+        st = data.get("stats") or {}
+        out["display_message"] = (f"{st.get('total', 0)} logins in {data.get('since_hours')}h: "
+                                  f"{st.get('success', 0)} ok, {st.get('failed', 0)} failed, {st.get('lockout', 0)} lockout")
+    except Exception as e:
+        out["source"] = "directory only"
+        out["host_agent_error"] = str(e)
+    # Directory lockout data (always available)
+    try:
+        if account and '@' in account:
+            _, name, a = _get_account_raw(account, "zimbraAccountStatus,zimbraPasswordLockoutFailureTime,"
+                                                   "zimbraPasswordLockoutLockedTime,zimbraLastLogonTimestamp")
+            out["directory"] = [{"account": name, "status": a.get("zimbraAccountStatus"),
+                                 "recent_failures": [_ldap_time_iso(t) for t in _as_list(a.get("zimbraPasswordLockoutFailureTime"))],
+                                 "locked_at": _ldap_time_iso(a.get("zimbraPasswordLockoutLockedTime")),
+                                 "last_login": _ldap_time_iso(a.get("zimbraLastLogonTimestamp"))}]
+        else:
+            root = _admin("""<SearchDirectoryRequest xmlns="urn:zimbraAdmin" types="accounts" limit="200"
+                  attrs="zimbraAccountStatus,zimbraPasswordLockoutFailureTime,zimbraPasswordLockoutLockedTime,zimbraLastLogonTimestamp">
+                  <query><![CDATA[(|(zimbraPasswordLockoutFailureTime=*)(zimbraAccountStatus=lockout))]]></query>
+                  </SearchDirectoryRequest>""")
+            rows = []
+            for el in root.findall(f'.//{_A}account'):
+                a = _attrs_multi(el)
+                rows.append({"account": el.get('name'), "status": a.get("zimbraAccountStatus"),
+                             "recent_failures": len(_as_list(a.get("zimbraPasswordLockoutFailureTime"))),
+                             "last_failure": max((_ldap_time_iso(t) or '' for t in _as_list(a.get("zimbraPasswordLockoutFailureTime"))), default=None) or None,
+                             "locked_at": _ldap_time_iso(a.get("zimbraPasswordLockoutLockedTime"))})
+            out["directory_failures"] = sorted(rows, key=lambda r: r["last_failure"] or '', reverse=True)
+            out["directory_note"] = ("Accounts with failed-password records kept by the lockout policy "
+                                     "(cleared after a successful login or the failure window).")
+    except Exception as e:
+        out["directory_error"] = str(e)
+    if "display_message" not in out:
+        out["display_message"] = "Host agent unavailable; showing directory lockout data only"
+    return tool_response(out)
+
+
+# ======================= B5. privileged accounts =======================
+
+_LOGIN_AS_RIGHTS = {"adminloginas", "adminlogincalendarresourceas", "loginas"}
+
+
+def _grants(target_xml: str = '', grantee_xml: str = '') -> List[Dict[str, Any]]:
+    root = _admin(f'<GetGrantsRequest xmlns="urn:zimbraAdmin">{target_xml}{grantee_xml}</GetGrantsRequest>')
+    out = []
+    for g in root.findall(f'.//{_A}grant'):
+        t, ge, r = g.find(f'{_A}target'), g.find(f'{_A}grantee'), g.find(f'{_A}right')
+        out.append({"target": {"type": t.get('type'), "name": t.get('name'), "id": t.get('id')} if t is not None else None,
+                    "grantee": {"type": ge.get('type'), "name": ge.get('name'), "id": ge.get('id')} if ge is not None else None,
+                    "right": (r.text or '').strip() if r is not None else None,
+                    "deny": r is not None and r.get('deny') == '1',
+                    "can_delegate": r is not None and r.get('canDelegate') == '1'})
+    return out
+
+
+@admin_only_tool()
+def auditPrivilegedAccounts(domain: Optional[str] = None, inactive_days: int = 90) -> str:
+    """Audit who has admin power: global/delegated/domain admins, admin groups and their members,
+    and every grant that lets someone log in as other users (adminLoginAs / loginAs).
+
+    Args:
+        domain: Only check grants on this domain (admin accounts are always listed). Default: all domains.
+        inactive_days: Flag admin accounts with no login for this many days. Default: 90.
+    """
+    try:
+        warnings = []
+        root = _admin("""<SearchDirectoryRequest xmlns="urn:zimbraAdmin" types="accounts" limit="1000"
+              attrs="zimbraIsAdminAccount,zimbraIsDelegatedAdminAccount,zimbraIsDomainAdminAccount,zimbraAccountStatus,zimbraLastLogonTimestamp,zimbraIsSystemAccount">
+              <query><![CDATA[(|(zimbraIsAdminAccount=TRUE)(zimbraIsDelegatedAdminAccount=TRUE)(zimbraIsDomainAdminAccount=TRUE))]]></query>
+              </SearchDirectoryRequest>""")
+        cutoff = datetime.now(timezone.utc) - timedelta(days=inactive_days)
+        admins = []
+        for el in root.findall(f'.//{_A}account'):
+            a = _attrs_multi(el)
+            kind = ("global" if a.get("zimbraIsAdminAccount") == "TRUE" else
+                    "domain" if a.get("zimbraIsDomainAdminAccount") == "TRUE" else "delegated")
+            last = _parse_zimbra_time(a.get("zimbraLastLogonTimestamp"))
+            row = {"account": el.get('name'), "type": kind, "status": a.get("zimbraAccountStatus"),
+                   "last_login": last.astimezone().isoformat(timespec='seconds') if last else None,
+                   "system_account": a.get("zimbraIsSystemAccount") == "TRUE"}
+            admins.append(row)
+            if row["status"] == "active" and not row["system_account"] and (last is None or last < cutoff):
+                warnings.append(f"Admin {row['account']} ({kind}) is active but has no login in {inactive_days}+ days")
+        groups = []
+        groot = _admin("""<SearchDirectoryRequest xmlns="urn:zimbraAdmin" types="distributionlists" limit="500"
+              attrs="zimbraIsAdminGroup,zimbraMailStatus"><query><![CDATA[(zimbraIsAdminGroup=TRUE)]]></query>
+              </SearchDirectoryRequest>""")
+        for el in groot.findall(f'.//{_A}dl'):
+            members = []
+            try:
+                mroot = _admin(f'<GetDistributionListRequest xmlns="urn:zimbraAdmin" limit="0">'
+                               f'<dl by="id">{el.get("id")}</dl></GetDistributionListRequest>')
+                members = [m.text for m in mroot.findall(f'.//{_A}dlm') if m.text]
+            except Exception as e:
+                members = [f"(could not read members: {str(e)[:80]})"]
+            groups.append({"group": el.get('name'), "members": members})
+        # grants: global + domains (+ entries carrying login-as ACEs)
+        grants = []
+        try:
+            grants += _grants('<target type="global"/>')
+        except Exception as e:
+            warnings.append(f"global grants not readable: {e}")
+        if domain:
+            domains = [domain]
+        else:
+            droot = query_zimbra_api('<GetAllDomainsRequest xmlns="urn:zimbraAdmin"/>')
+            parse_zimbra_response(droot)
+            domains = [d.get('name') for d in droot.findall(f'.//{_A}domain')]
+        for d in domains[:200]:
+            try:
+                grants += _grants(f'<target type="domain" by="name">{_xml_text(d)}</target>')
+            except Exception as e:
+                warnings.append(f"grants on {d} not readable: {str(e)[:100]}")
+        # accounts/DLs that carry login-as ACEs themselves
+        try:
+            aroot = _admin("""<SearchDirectoryRequest xmlns="urn:zimbraAdmin" types="accounts,distributionlists,resources"
+                  limit="500" attrs="zimbraACE"><query><![CDATA[(zimbraACE=*)]]></query></SearchDirectoryRequest>""")
+            for el2 in aroot.iter():
+                if el2.tag in (f'{_A}account', f'{_A}dl', f'{_A}calresource'):
+                    aces = _as_list(_attrs_multi(el2).get("zimbraACE"))
+                    if any(re.search(r'loginAs', x, re.I) for x in aces):
+                        ttype = el2.tag.replace(_A, '')
+                        grants += _grants(f'<target type="{ttype}" by="id">{el2.get("id")}</target>')
+        except Exception as e:
+            warnings.append(f"per-account ACE scan failed: {str(e)[:100]}")
+        login_as = [g for g in grants if (g["right"] or '').lower() in _LOGIN_AS_RIGHTS and not g["deny"]]
+        for g in login_as:
+            warnings.append(f"{g['grantee']['name'] if g['grantee'] else '?'} ({g['grantee']['type'] if g['grantee'] else '?'}) "
+                            f"may log in as users of {g['target']['type']}:{g['target']['name']} via {g['right']}")
+        admin_grants = [g for g in grants if g not in login_as]
+        by_grantee: Dict[str, List[str]] = {}
+        for g in admin_grants:
+            key = f"{g['grantee']['name']} ({g['grantee']['type']})" if g['grantee'] else '?'
+            by_grantee.setdefault(key, []).append(f"{'-' if g['deny'] else ''}{g['right']} on {g['target']['type']}:{g['target']['name']}")
+        return tool_response({
+            "status": "success",
+            "admin_accounts": admins,
+            "admin_groups": groups,
+            "login_as_grants": login_as,
+            "other_admin_grants_by_grantee": by_grantee,
+            "warnings": warnings,
+            "note": "Global admins can log in as anyone without a grant. login_as_grants lists the extra paths "
+                    "(adminLoginAs / loginAs) given to delegated admins, groups or users.",
+            "display_message": f"{len(admins)} admin accounts, {len(groups)} admin groups, "
+                               f"{len(login_as)} login-as grants, {len(warnings)} warnings"})
+    except Exception as e:
+        return tool_response({"status": "error", "message": f"auditPrivilegedAccounts failed: {e}"})
+
+
+# ======================= B6. effective attribute value =======================
+
+@admin_only_tool()
+def getEffectiveAttr(email: str, attrs: str) -> str:
+    """Show the value an account really uses for attributes, and where it comes from
+    (account itself, its COS, the domain, or global config).
+
+    Use this before judging who is affected by a setting: searchByAttribute only sees values
+    stored on the account, not values inherited from the COS.
+
+    Args:
+        email: Account email address. Example: "user@example.com".
+        attrs: Comma-separated attribute names. Example: "zimbraPrefCalendarAutoAddInvites,zimbraFeatureMobileSyncEnabled".
+    """
+    try:
+        names = [a.strip() for a in attrs.split(',') if a.strip()]
+        if not names:
+            return tool_response({"status": "error", "message": "attrs is empty"})
+        not_account = []
+        while True:
+            try:
+                alist = ",".join(names)
+                acct_id, name, own = _get_account_raw(email, alist + ",zimbraCOSId", apply_cos=False)
+                break
+            except Exception as e:
+                m = re.search(r'requested attribute (\S+) is not on account', str(e))
+                if not m or m.group(1) not in names:
+                    raise
+                names.remove(m.group(1))
+                not_account.append(m.group(1))
+                if not names:
+                    return tool_response({"status": "error", "message": f"Not account attributes: {', '.join(not_account)}"})
+        _, _, eff = _get_account_raw(email, alist, apply_cos=True)
+        # COS: account's own, else the domain default COS, else "default"
+        cos_id = own.get("zimbraCOSId")
+        dom_name = name.split('@')[1]
+        droot = _admin(f'<GetDomainRequest xmlns="urn:zimbraAdmin" applyConfig="0">'
+                       f'<domain by="name">{_xml_text(dom_name)}</domain></GetDomainRequest>')
+        dattrs = _attrs_multi(droot.find(f'.//{_A}domain'))
+        cos_source = "account"
+        if not cos_id:
+            cos_id = dattrs.get("zimbraDomainDefaultCOSId")
+            cos_source = "domain default COS"
+        cos_xml = f'<cos by="id">{cos_id}</cos>' if cos_id else '<cos by="name">default</cos>'
+        if not cos_id:
+            cos_source = "global default COS"
+        try:
+            croot = _admin(f'<GetCosRequest xmlns="urn:zimbraAdmin" attrs="{_xml_text(alist)}">{cos_xml}</GetCosRequest>')
+        except Exception:  # an account-only attribute in the list: read the whole COS instead
+            croot = _admin(f'<GetCosRequest xmlns="urn:zimbraAdmin">{cos_xml}</GetCosRequest>')
+        cos_el = croot.find(f'.//{_A}cos')
+        cattrs = _attrs_multi(cos_el) if cos_el is not None else {}
+        groot = query_zimbra_api('<GetAllConfigRequest xmlns="urn:zimbraAdmin"/>')
+        parse_zimbra_response(groot)
+        gattrs = _attrs_multi(groot.find(f'.//{_A}GetAllConfigResponse'))
+        rows = []
+        for n in names:
+            levels = {"account": own.get(n), "cos": cattrs.get(n), "domain": dattrs.get(n), "global": gattrs.get(n)}
+            effective = eff.get(n)
+            source = next((lvl for lvl in ("account", "cos") if levels[lvl] not in (None, '')), None)
+            if source is None and effective not in (None, ''):
+                source = next((lvl for lvl in ("domain", "global") if levels[lvl] == effective), "inherited/default")
+            row = {"attribute": n, "effective_value": effective, "source": source or "not set",
+                   "levels": {k: v for k, v in levels.items() if v not in (None, '')}}
+            if _SECRET_ATTR_RE.search(n):
+                row = {**row, "effective_value": "<redacted>", "levels": {k: "<redacted>" for k in row["levels"]}}
+            rows.append(row)
+        return tool_response({"status": "success", "account": name,
+                              "cos": {"name": cos_el.get('name') if cos_el is not None else None, "chosen_by": cos_source},
+                              "attributes": rows,
+                              "not_account_attributes": not_account or None,
+                              "note": "effective_value is what Zimbra applies (account value, else COS). Domain and "
+                                      "global values only apply to attributes Zimbra inherits from them.",
+                              "display_message": "; ".join(f"{r['attribute']}={r['effective_value']} (from {r['source']})" for r in rows)})
+    except Exception as e:
+        return tool_response({"status": "error", "message": f"getEffectiveAttr failed: {e}"})
+
+
+# ======================= B7. global / server config =======================
+
+def _filter_attrs(attrs: Dict[str, Any], attr_filter: str, limit: int):
+    try:
+        rx = re.compile(attr_filter, re.I)
+    except re.error as e:
+        raise Exception(f"attr_filter is not a valid regex: {e}")
+    hit = {k: v for k, v in sorted(attrs.items()) if rx.search(k)}
+    keys = list(hit)[:limit]
+    return _redact({k: hit[k] for k in keys}), len(hit)
+
+
+@admin_only_tool()
+def getGlobalConfig(attr_filter: str, limit: int = 100) -> str:
+    """Read global configuration attributes matching a regex (secrets are redacted).
+
+    Args:
+        attr_filter: Regex on attribute names (required; the full config is very large). Example: "ReverseProxySSL|SmtpHostname|MtaLmtpHostLookup".
+        limit: Max attributes returned. Default: 100.
+    """
+    try:
+        root = query_zimbra_api('<GetAllConfigRequest xmlns="urn:zimbraAdmin"/>')
+        parse_zimbra_response(root)
+        attrs = _attrs_multi(root.find(f'.//{_A}GetAllConfigResponse'))
+        sel, total = _filter_attrs(attrs, attr_filter, limit)
+        return tool_response({"status": "success", "attr_filter": attr_filter, "matched": total,
+                              "returned": len(sel), "attributes": sel,
+                              "display_message": f"{total} global attribute(s) match '{attr_filter}'"})
+    except Exception as e:
+        return tool_response({"status": "error", "message": f"getGlobalConfig failed: {e}"})
+
+
+@admin_only_tool()
+def getServerConfig(attr_filter: str, server_name: Optional[str] = None, include_inherited: bool = True,
+                    limit: int = 100) -> str:
+    """Read a server's configuration attributes matching a regex (secrets are redacted).
+
+    Args:
+        attr_filter: Regex on attribute names (required). Example: "zimbraServiceEnabled|ReverseProxy|MailPort".
+        server_name: Server hostname. Default: the server the admin URL points to.
+        include_inherited: true = values in effect (global config applied); false = only values set on the server. Default: true.
+        limit: Max attributes returned. Default: 100.
+    """
+    try:
+        srv = _resolve_server(server_name)
+        root = _admin(f'<GetServerRequest xmlns="urn:zimbraAdmin" applyConfig="{1 if include_inherited else 0}">'
+                      f'<server by="id">{srv["id"]}</server></GetServerRequest>')
+        attrs = _attrs_multi(root.find(f'.//{_A}server'))
+        sel, total = _filter_attrs(attrs, attr_filter, limit)
+        return tool_response({"status": "success", "server": srv["name"], "include_inherited": include_inherited,
+                              "attr_filter": attr_filter, "matched": total, "returned": len(sel), "attributes": sel,
+                              "display_message": f"{total} attribute(s) of {srv['name']} match '{attr_filter}'"})
+    except Exception as e:
+        return tool_response({"status": "error", "message": f"getServerConfig failed: {e}"})
+
+
+# ======================= B8. patch level =======================
+
+@admin_only_tool()
+def getPatchLevel(include_all_packages: bool = False) -> str:
+    """Installed Zimbra patch level: zmcontrol -v release, patch packages (zimbra-patch, proxy-patch,
+    mta-patch, ldap-patch), key component versions (nginx, OpenJDK, Postfix, OpenSSL) and patch install history.
+
+    getVersionInfo only shows the mailbox service build, which can be older than the installed patches.
+    Needs the host agent (jt_zmmsgtrace 2.4.3+ on the mail server).
+
+    Args:
+        include_all_packages: Also list every installed zimbra-* package. Default: false.
+    """
+    try:
+        d = _host_api("hostinfo", {"all_packages": "1" if include_all_packages else None})
+        out = {"status": "success", "host": d.get("hostname"), "release": d.get("zmcontrol_version"),
+               "patch_packages": d.get("patch_packages"), "key_packages": d.get("key_packages"),
+               "patch_history": (d.get("patch_history") or [])[-15:], "os": d.get("os"), "kernel": d.get("kernel"),
+               "package_count": d.get("package_count")}
+        if include_all_packages:
+            out["all_packages"] = d.get("all_packages")
+        try:
+            vroot = query_zimbra_api('<GetVersionInfoRequest xmlns="urn:zimbraAdmin"/>')
+            info = vroot.find(f'.//{_A}info')
+            out["mailboxd_version"] = info.get('version') if info is not None else None
+        except Exception:
+            pass
+        last = (d.get("patch_history") or [{}])[-1]
+        out["display_message"] = f"{d.get('zmcontrol_version')}; last patch: {last.get('entry')} ({last.get('time')})"
+        return tool_response(out)
+    except Exception as e:
+        return tool_response({"status": "error", "message": f"getPatchLevel failed: {e}"})
+
+
+# ======================= B9. certificates =======================
+
+def _cert_time(s: Optional[str]) -> Optional[datetime]:
+    if not s:
+        return None
+    s = re.sub(r'\s+', ' ', s.strip())
+    for fmt in ("%b %d %H:%M:%S %Y %Z", "%b %d %H:%M:%S %Y"):
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+@admin_only_tool()
+def getCertificateInfo(server_name: Optional[str] = None, warn_days: int = 30) -> str:
+    """Deployed TLS certificates per service (proxy, mailboxd, MTA, LDAP): subject, SAN, issuer, expiry,
+    days left, and whether all services use the same certificate.
+
+    Args:
+        server_name: Server hostname. Default: all servers.
+        warn_days: Warn when a certificate expires within this many days. Default: 30.
+    """
+    try:
+        servers = [_resolve_server(server_name)] if server_name else _all_servers()
+        now = datetime.now(timezone.utc)
+        certs, warnings, source = [], [], "GetCertRequest"
+        agent_host = (urlparse(zimbra_config.jt_zmmsgtrace_base_url or '').hostname or '').lower()
+        if len(servers) == 1 and agent_host:
+            try:
+                for c in _host_api("certs").get("certificates", []):
+                    na = _cert_time(c.get("not_after"))
+                    certs.append({"server": servers[0]["name"], "service": c.get("service"), "subject": c.get("subject"),
+                                  "san": c.get("san") or [], "issuer": c.get("issuer"), "not_before": c.get("not_before"),
+                                  "not_after": na.isoformat() if na else c.get("not_after"),
+                                  "days_left": (na - now).days if na else None, "sha256": c.get("sha256")})
+                source = "host agent (deployed certificate files)"
+                for row in certs:
+                    if row["days_left"] is not None and row["days_left"] < warn_days:
+                        warnings.append(f"{row['server']} {row['service']}: expires in {row['days_left']} days ({row['not_after']})")
+                servers = []
+            except Exception as e:
+                warnings.append(f"host agent: {str(e)[:120]}; falling back to GetCertRequest")
+        for srv in servers:
+            try:
+                root = _admin(f'<GetCertRequest xmlns="urn:zimbraAdmin" type="all" server="{srv["id"]}"/>',
+                              timeout=120, attempts=1)
+            except Exception as e:
+                warnings.append(f"{srv['name']}: {str(e)[:150]}")
+                continue
+            for c in root.findall(f'.//{_A}cert'):
+                def t(tag):
+                    el = c.find(f'{_A}{tag}')
+                    return el.text.strip() if el is not None and el.text else None
+                na = _cert_time(t('notAfter'))
+                days = (na - now).days if na else None
+                row = {"server": c.get('server') or srv['name'], "service": c.get('type'), "subject": t('subject'),
+                       "san": [x.strip() for x in (t('SubjectAltName') or '').split(',') if x.strip()],
+                       "issuer": t('issuer'), "not_before": t('notBefore'),
+                       "not_after": na.isoformat() if na else t('notAfter'), "days_left": days}
+                certs.append(row)
+                if days is not None and days < warn_days:
+                    warnings.append(f"{row['server']} {row['service']}: expires in {days} days ({row['not_after']})")
+        same = {}
+        for c in certs:
+            same.setdefault(c["server"], set()).add(c.get("sha256") or (c["subject"], c["not_after"]))
+        consistent = {s: len(v) == 1 for s, v in same.items()}
+        for s, ok in consistent.items():
+            if not ok:
+                warnings.append(f"{s}: services use different certificates")
+        soonest = min((c["days_left"] for c in certs if c["days_left"] is not None), default=None)
+        return tool_response({"status": "success", "source": source, "certificates": certs,
+                              "same_cert_on_all_services": consistent,
+                              "warnings": warnings,
+                              "display_message": f"{len(certs)} certificate(s); soonest expiry in {soonest} days"
+                                                 + (f"; {len(warnings)} warning(s)" if warnings else "")})
+    except Exception as e:
+        return tool_response({"status": "error", "message": f"getCertificateInfo failed: {e}"})
+
+
+# ======================= B10. mail queue actions =======================
+
+@admin_only_tool()
+def queueAction(server_name: str,
+                action: str,
+                queue_name: str = "deferred",
+                ids: Optional[Union[str, List[str]]] = None,
+                sender: Optional[str] = None,
+                recipient: Optional[str] = None,
+                confirm: bool = False,
+                max_messages: int = 500) -> str:
+    """Hold, release, requeue or delete queued messages (Postfix queue). Dry run unless confirm=true.
+
+    Pick the messages by queue ids (from getQueueList) and/or a sender/recipient substring.
+    "delete" removes the messages for good. "release" only applies to the hold queue.
+
+    Args:
+        server_name: MTA server hostname. Example: "mail.example.com".
+        action: "hold", "release", "requeue" or "delete".
+        queue_name: "deferred", "active", "incoming", "hold" or "corrupt". Default: "deferred".
+        ids: Queue ids (comma-separated or list).
+        sender: Only messages whose sender contains this text. Example: "bad@example.net".
+        recipient: Only messages with a recipient containing this text.
+        confirm: true = perform the action. Default: false (dry run).
+        max_messages: Refuse to act on more than this many messages. Default: 500.
+    """
+    try:
+        action = (action or '').lower()
+        if action not in ("hold", "release", "requeue", "delete"):
+            return tool_response({"status": "error", "message": "action must be hold, release, requeue or delete"})
+        if action == "release" and queue_name != "hold":
+            return tool_response({"status": "error", "message": "release only applies to queue_name='hold'"})
+        id_list = [i.strip() for i in (ids.split(',') if isinstance(ids, str) else (ids or [])) if i and i.strip()]
+        if not (id_list or sender or recipient):
+            return tool_response({"status": "error", "message": "Give ids, sender or recipient (no 'whole queue' action)"})
+
+        def scan():
+            root = _admin(f'<GetMailQueueRequest xmlns="urn:zimbraAdmin"><server name="{_xml_text(server_name)}">'
+                          f'<queue name="{_xml_text(queue_name)}" scan="1" wait="5"><query limit="5000" offset="0"/></queue>'
+                          f'</server></GetMailQueueRequest>', timeout=60)
+            items = []
+            for qi in root.findall(f'.//{_A}qi'):
+                rcpts = [r.get('addr') or '' for r in qi.findall(f'{_A}recipient')] or [qi.get('to') or '']
+                items.append({"id": qi.get('id'), "sender": qi.get('from'), "recipients": rcpts,
+                              "time": _ms_iso(qi.get('time')) or qi.get('time'), "size": qi.get('size')})
+            return items
+
+        def pick(items):
+            sel = items
+            if id_list:
+                sel = [i for i in sel if i["id"] in id_list]
+            if sender:
+                sel = [i for i in sel if sender.lower() in (i["sender"] or '').lower()]
+            if recipient:
+                sel = [i for i in sel if any(recipient.lower() in r.lower() for r in i["recipients"])]
+            return sel
+
+        before = pick(scan())
+        if len(before) > max_messages:
+            return tool_response({"status": "error", "message": f"{len(before)} matches exceed max_messages={max_messages}"})
+        if not before:
+            return tool_response({"status": "success", "matched": 0, "message": f"No matching messages in {queue_name}"})
+        if not confirm:
+            return tool_response({"status": "success", "dry_run": True, "action": action, "queue": queue_name,
+                                  "matched": len(before), "messages": before[:200],
+                                  "display_message": f"Dry run: {action} {len(before)} message(s) in {queue_name}. Call again with confirm=true."})
+        qids = ",".join(i["id"] for i in before)
+        _admin(f'<MailQueueActionRequest xmlns="urn:zimbraAdmin"><server name="{_xml_text(server_name)}">'
+               f'<queue name="{_xml_text(queue_name)}"><action op="{action}" by="id">{qids}</action></queue>'
+               f'</server></MailQueueActionRequest>')
+        time.sleep(2)
+        left = {i["id"] for i in scan()} & {i["id"] for i in before}
+        _audit_write("queueAction", server_name, {"op": action, "queue": queue_name, "ids": qids,
+                                                  "count": len(before), "still_in_queue": len(left)})
+        return tool_response({"status": "success", "action": action, "queue": queue_name, "requested": len(before),
+                              "still_in_queue": len(left),
+                              "note": "requeue keeps messages in the queue until the next delivery attempt",
+                              "display_message": f"{action}: {len(before)} message(s); {len(left)} still in {queue_name}"})
+    except Exception as e:
+        return tool_response({"status": "error", "message": f"queueAction failed: {e}"})
+
+
+# ======================= B11. server statistics =======================
+
+_KEY_STATS = ("heap_used", "heap_free", "mbox_cache", "mbox_cache_size", "mbox_count", "db_pool_size",
+              "db_conn_ms_avg", "soap_sessions", "soap_count", "soap_ms_avg", "imap_conn", "imap_ssl_conn",
+              "pop_conn", "pop_ssl_conn", "lmtp_rcvd_msgs", "lmtp_dlvd_msgs", "gc_minor_count", "gc_major_count",
+              "lucene_ix_cmt_count", "account_cache_size", "msg_cache_size")
+
+
+@admin_only_tool()
+def getServerStats(stat_filter: Optional[str] = None, include_host: bool = True) -> str:
+    """Mailbox server statistics (Java heap, connections, caches, SOAP latency) plus host load,
+    memory and disk usage when the host agent is available.
+
+    Args:
+        stat_filter: Regex on stat names to return instead of the default key set. Example: "heap|gc_". Use ".*" for all.
+        include_host: Add load, memory and disk from the host agent. Default: true.
+    """
+    try:
+        root = _admin('<GetServerStatsRequest xmlns="urn:zimbraAdmin"/>')
+        stats = {}
+        for s in root.findall(f'.//{_A}stat'):
+            v = s.text
+            try:
+                v = float(v) if '.' in (v or '') else int(v)
+            except (TypeError, ValueError):
+                pass
+            stats[s.get('name')] = v
+        if stat_filter:
+            rx = re.compile(stat_filter, re.I)
+            sel = {k: v for k, v in stats.items() if rx.search(k)}
+        else:
+            sel = {k: stats[k] for k in _KEY_STATS if k in stats}
+        out = {"status": "success", "server_stats": sel, "available_stats": len(stats)}
+        if include_host:
+            try:
+                h = _host_api("hostinfo")
+                mem = h.get("memory") or {}
+                out["host"] = {"hostname": h.get("hostname"), "loadavg": h.get("loadavg"), "cpu_count": h.get("cpu_count"),
+                               "uptime_days": round((h.get("uptime_seconds") or 0) / 86400, 1),
+                               "memory_total_gb": round(mem.get("MemTotal", 0) / 2**30, 1),
+                               "memory_available_gb": round(mem.get("MemAvailable", 0) / 2**30, 1),
+                               "swap_used_gb": round((mem.get("SwapTotal", 0) - mem.get("SwapFree", 0)) / 2**30, 2),
+                               "disks": [{"path": d["path"], "used_percent": d["used_percent"],
+                                          "avail_gb": round(d["avail_bytes"] / 2**30, 1),
+                                          "total_gb": round(d["total_bytes"] / 2**30, 1)} for d in h.get("disks") or []]}
+            except Exception as e:
+                out["host_agent_error"] = str(e)
+        hp = out.get("host", {})
+        out["display_message"] = (f"heap used {sel.get('heap_used', '?')}, " if 'heap_used' in sel else '') + \
+            (f"load {hp.get('loadavg')}, disk {[(d['path'], d['used_percent']) for d in hp.get('disks', [])]}" if hp else "server stats")
+        return tool_response(out)
+    except Exception as e:
+        return tool_response({"status": "error", "message": f"getServerStats failed: {e}"})
+
+
+# ======================= B12-B14. Network Edition =======================
+
+_LICENSE_HIDE = {"Signature", "SignatureFields", "KeystoreId", "ActivationComputerId"}
+
+
+@admin_only_tool()
+def getLicenseInfo() -> str:
+    """Network Edition license: type, validity dates, days until expiry, account limits and usage. Not available on open source Zimbra."""
+    try:
+        root = _admin('<GetLicenseRequest xmlns="urn:zimbraAdmin"/>')
+        sections: Dict[str, Dict[str, Any]] = {}
+        limits = []
+        lic_resp = root.find(f'.//{_A}GetLicenseResponse')
+        for sec in (list(lic_resp) if lic_resp is not None else []):
+            sname = sec.tag.replace(_A, '')
+            for a in sec.findall(f'{_A}attr'):
+                n = a.get('name')
+                if n in _LICENSE_HIDE:
+                    continue
+                mx, us, fs = a.find(f'{_A}maxLimit'), a.find(f'{_A}usedLimit'), a.find(f'{_A}featureStatus')
+                if mx is not None:
+                    row = {"feature": n, "enabled": (fs.text if fs is not None else '') == 'true'}
+                    if mx.text and mx.text.strip().lstrip('-').isdigit():
+                        row["max"], row["used"] = int(mx.text), int(us.text) if us is not None and (us.text or '').lstrip('-').isdigit() else None
+                    limits.append(row)
+                else:
+                    sections.setdefault(sname, {})[n] = (a.text or '').strip()
+        info = {**sections.get('license', {}), **sections.get('activation', {}), **sections.get('info', {})}
+        acct = next((l for l in limits if l["feature"] == "AccountsLimit"), {})
+        days = info.get("DaysUntilLicenseExpiry")
+        perpetual = (info.get("LicenseType") or '').lower() == 'perpetual' or not info.get("ValidUntil")
+        warn = []
+        if not perpetual and days and days.lstrip('-').isdigit() and int(days) < 30:
+            warn.append(f"License expires in {days} days")
+        if acct.get("max") and acct.get("used") is not None and acct["used"] >= acct["max"] * 0.9:
+            warn.append(f"Accounts {acct['used']}/{acct['max']} (90%+ of the license)")
+        on_hold = info.get("FeaturesOnHold")
+        return tool_response({"status": "success",
+                              "license": {k: info.get(k) for k in ("LicenseType", "InstallType", "Status", "ValidFrom", "ValidUntil",
+                                                                   "DaysUntilLicenseExpiry", "GracePeriodInDays", "RemainingGracePeriodDays",
+                                                                   "IssuedOn", "IssuedToName", "ResellerName", "LicenseVersion",
+                                                                   "ZimbraVersion", "TotalAccounts", "TotalAdminAccounts", "ServerTime")
+                                          if info.get(k) not in (None, '')},
+                              "limits": [l for l in limits if "max" in l],
+                              "features": {l["feature"]: l["enabled"] for l in limits if "max" not in l},
+                              "features_on_hold": on_hold or None, "warnings": warn,
+                              "expires": None if perpetual else info.get("ValidUntil"),
+                              "display_message": (f"{info.get('LicenseType', '?')} license, "
+                                                  + ("no expiry" if perpetual else f"valid until {info.get('ValidUntil')} ({days} days)")
+                                                  + f"; accounts {acct.get('used')}/{acct.get('max')}")})
+    except Exception as e:
+        msg = str(e)
+        if 'unknown document' in msg.lower() or 'UNKNOWN_DOCUMENT' in msg:
+            msg = "Not a Network Edition server (no license API)"
+        return tool_response({"status": "error", "message": f"getLicenseInfo failed: {msg}"})
+
+
+@admin_only_tool()
+def getBackupStatus(server_name: Optional[str] = None, limit: int = 10) -> str:
+    """Network Edition backups: recent full/incremental backups with time and result, backup disk space,
+    and the backup target. Not available on open source Zimbra.
+
+    Args:
+        server_name: Mailbox server hostname. Default: the server the admin URL points to.
+        limit: Max backups listed (newest first). Default: 10.
+    """
+    try:
+        srv = _resolve_server(server_name, "mailbox")
+        root = _admin(f'<BackupQueryRequest xmlns="urn:zimbraAdmin"><query server="{_xml_text(srv["name"])}"/></BackupQueryRequest>')
+        resp = root.find(f'.//{_A}BackupQueryResponse')
+        backups = []
+        for b in root.findall(f'.//{_A}backup'):
+            backups.append({"label": b.get('label'), "type": b.get('type'), "aborted": b.get('aborted') == '1',
+                            "start": _ms_iso(b.get('start')), "end": _ms_iso(b.get('end')),
+                            "accounts": b.get('accountsCount') or b.get('numAccounts'),
+                            "errors": len(b.findall(f'.//{_A}error'))})
+        backups.sort(key=lambda x: x["start"] or '', reverse=True)
+        target = None
+        try:
+            sroot = _admin(f'<GetServerRequest xmlns="urn:zimbraAdmin" applyConfig="1" attrs="zimbraBackupTarget,zimbraBackupMode">'
+                           f'<server by="id">{srv["id"]}</server></GetServerRequest>')
+            sa = _attrs_multi(sroot.find(f'.//{_A}server'))
+            target = {"target": sa.get("zimbraBackupTarget"), "mode": sa.get("zimbraBackupMode")}
+        except Exception:
+            pass
+        free, total = int(resp.get('freeSpace', 0) or 0), int(resp.get('totalSpace', 0) or 0)
+        last_full = next((b for b in backups if b["type"] == "full"), None)
+        warn = []
+        if not backups:
+            warn.append("No Zimbra backups found (backups may be done another way, e.g. VM snapshots)")
+        elif last_full and last_full["start"] and datetime.fromisoformat(last_full["start"]) < datetime.now() - timedelta(days=8):
+            warn.append(f"Last full backup is older than 8 days ({last_full['start']})")
+        if any(b["aborted"] or b["errors"] for b in backups[:3]):
+            warn.append("One of the last 3 backups was aborted or had errors")
+        return tool_response({"status": "success", "server": srv["name"], "backup_target": target,
+                              "disk": {"free_gb": round(free / 2**30, 1), "total_gb": round(total / 2**30, 1)},
+                              "backups": backups[:limit], "backup_count": len(backups), "warnings": warn,
+                              "display_message": (f"Last backup {backups[0]['type']} at {backups[0]['start']}" if backups
+                                                  else "No Zimbra backups found")})
+    except Exception as e:
+        msg = str(e)
+        if 'unknown document' in msg.lower():
+            msg = "Not a Network Edition server (no backup API)"
+        return tool_response({"status": "error", "message": f"getBackupStatus failed: {msg}"})
+
+
+@admin_only_tool()
+def getTwoFactorStatus(domain: Optional[str] = None) -> str:
+    """Two-factor authentication: which accounts have it enabled, which COS make it available or required,
+    and accounts with app-specific passwords (which bypass 2FA). Network Edition feature.
+
+    Args:
+        domain: Only accounts of this domain. Default: all domains.
+    """
+    try:
+        dom = f'<domain by="name">{_xml_text(domain)}</domain>' if domain else ''
+        croot = query_zimbra_api('<GetAllCosRequest xmlns="urn:zimbraAdmin"/>')
+        parse_zimbra_response(croot)
+        cos_rows = []
+        for c in croot.findall(f'.//{_A}cos'):
+            a = _attrs_multi(c)
+            cos_rows.append({"cos": c.get('name'),
+                             "available": a.get("zimbraFeatureTwoFactorAuthAvailable"),
+                             "required": a.get("zimbraFeatureTwoFactorAuthRequired"),
+                             "methods_allowed": a.get("zimbraTwoFactorAuthMethodAllowed")})
+        root = _admin(f"""<SearchDirectoryRequest xmlns="urn:zimbraAdmin" types="accounts" limit="2000"
+              attrs="zimbraTwoFactorAuthEnabled,zimbraFeatureTwoFactorAuthRequired,zimbraFeatureTwoFactorAuthAvailable,zimbraAppSpecificPassword,zimbraTwoFactorAuthMethodEnabled,zimbraAccountStatus">
+              {dom}<query><![CDATA[(&{_SYSTEM_ACCOUNT_FILTER})]]></query></SearchDirectoryRequest>""")
+        enabled, app_pw, overrides, total = [], [], [], 0
+        for el in root.findall(f'.//{_A}account'):
+            n = el.get('name') or ''
+            if n.lower().startswith(('galsync', 'spam.', 'ham.', 'virus-quarantine')):
+                continue
+            total += 1
+            a = _attrs_multi(el)
+            if a.get("zimbraTwoFactorAuthEnabled") == "TRUE":
+                enabled.append({"account": n, "methods": _as_list(a.get("zimbraTwoFactorAuthMethodEnabled")) or None})
+            if a.get("zimbraAppSpecificPassword"):
+                app_pw.append({"account": n, "app_passwords": len(_as_list(a.get("zimbraAppSpecificPassword")))})
+            if a.get("zimbraFeatureTwoFactorAuthRequired") or a.get("zimbraFeatureTwoFactorAuthAvailable"):
+                overrides.append({"account": n, "required": a.get("zimbraFeatureTwoFactorAuthRequired"),
+                                  "available": a.get("zimbraFeatureTwoFactorAuthAvailable")})
+        return tool_response({"status": "success", "accounts_checked": total,
+                              "accounts_with_2fa": enabled, "accounts_without_2fa": total - len(enabled),
+                              "accounts_with_app_passwords": app_pw, "account_overrides": overrides or None,
+                              "cos_settings": cos_rows,
+                              "note": "App-specific passwords log in without the second factor (IMAP/SMTP/ActiveSync clients).",
+                              "display_message": f"2FA on {len(enabled)}/{total} accounts; {len(app_pw)} with app-specific passwords"})
+    except Exception as e:
+        return tool_response({"status": "error", "message": f"getTwoFactorStatus failed: {e}"})
+
+
+
+def _mailbox_stats_server() -> str:
+    try:
+        return _resolve_server(None, "mailbox")["name"]
+    except Exception:
+        return urlparse(zimbra_config.admin_url or '').hostname or 'unknown'
+
+
+def _cos_inheritance_check(query: str) -> Dict[str, Any]:
+    """COS whose own values match an account filter: their accounts inherit the value."""
+    try:
+        root = _admin(f"""<SearchDirectoryRequest xmlns="urn:zimbraAdmin" types="coses" limit="200" attrs="cn">
+                          <query><![CDATA[{query}]]></query></SearchDirectoryRequest>""")
+        names = [c.get('name') for c in root.findall(f'.//{_A}cos')]
+    except Exception:
+        return {}
+    if not names:
+        return {"cos_matching_filter": []}
+    return {"cos_matching_filter": names,
+            "inheritance_warning": (f"COS {', '.join(names)} match this filter themselves. Accounts in those COS "
+                                    "that have no value of their own inherit it but are NOT in results. "
+                                    "Use countAccountByCOS for how many, getEffectiveAttr to check one account.")}
+
+
+@admin_only_tool()
+def getGrants(target_type: str = "account",
+              target_name: Optional[str] = None,
+              grantee_type: Optional[str] = None,
+              grantee_name: Optional[str] = None) -> str:
+    """Get permission grants (ACLs) for access control auditing.
+
+    Args:
+        target_type: Resource type. Values: "account", "domain", "dl", "cos", "server", "calresource", "global". Default: "account".
+        target_name: Resource name. Example: "user@example.com" (account), "example.com" (domain). Default: every domain/cos/server when target_type is one of those; "global" needs no name; account/dl/calresource need target_name or grantee_name.
+        grantee_type: Grantee type filter. Values: "usr", "grp", "dom", "all", "pub", "guest". Default: "usr" when grantee_name is given.
+        grantee_name: Grantee name. Example: "admin@example.com". Without target_name, returns this grantee's grants everywhere.
+    """
+    if target_name or target_type in ("global", "config"):
+        return _getGrants_single(target_type, target_name, grantee_type, grantee_name)
+    if target_type in ("domain", "cos", "server"):
+        try:
+            req = {"domain": "GetAllDomainsRequest", "cos": "GetAllCosRequest", "server": "GetAllServersRequest"}[target_type]
+            root = query_zimbra_api(f'<{req} xmlns="urn:zimbraAdmin"/>')
+            parse_zimbra_response(root)
+            names = [e.get('name') for e in root.findall(f'.//{_A}{target_type}') if e.get('name')]
+            grants, errors = [], []
+            for n in names[:200]:
+                part = json.loads(_getGrants_single(target_type, n, grantee_type, grantee_name))
+                if part.get("status") == "success":
+                    grants += part.get("grants", [])
+                else:
+                    errors.append({"target": n, "error": part.get("message")})
+            return tool_response({"status": "success", "target_type": target_type, "targets_checked": len(names[:200]),
+                                  "grants": grants, "count": len(grants), "errors": errors or None,
+                                  "display_message": f"Found {len(grants)} grants on {len(names[:200])} {target_type}(s)"})
+        except Exception as e:
+            return tool_response({"status": "error", "message": f"Failed to get grants: {e}"})
+    if grantee_name:
+        return _getGrants_single(target_type, None, grantee_type, grantee_name)
+    return tool_response({"status": "error",
+                          "message": f"target_type '{target_type}' needs target_name (e.g. user@example.com), "
+                                     "or give grantee_name to list one grantee's grants everywhere. "
+                                     "For all admin and login-as grants use auditPrivilegedAccounts."})
 
 # ======================= CLI Argument Parser =======================
 
@@ -7923,7 +9204,7 @@ if __name__ == "__main__":
     setup_http_session()
 
     logger.info("=" * 80)
-    logger.info("Zimbra Collaboration MCP Server v1.12.0")
+    logger.info("Zimbra Collaboration MCP Server v1.16.0")
     logger.info("=" * 80)
 
     # Calculate tool count based on feature toggles
@@ -7945,7 +9226,7 @@ if __name__ == "__main__":
         logger.info("         host/time, jt_zmmsgtrace_search")
         logger.info("  System: health_check, clear_cache, cache_stats, getVersionInfo")
     else:
-        tool_count = 46 + mail_read_count  # 46 base + mail_read
+        tool_count = 61 + mail_read_count + (2 if zimbra_config.enable_mail_read else 0)  # 61 base + mail_read + cross-mailbox
         logger.info(f"Available Tools ({tool_count} total, admin mode):")
         logger.info("  Account: getAccountInfo, getAccountQuota, getAccountAliases,")
         logger.info("           unlockAccount, getAllAccounts, getAccountCount")
@@ -7959,6 +9240,12 @@ if __name__ == "__main__":
         logger.info("  Rights: getGrants, checkRight, getDelegates")
         logger.info("  Bulk Audit: getAllDelegations, getAllForwardings,")
         logger.info("              getAllOutOfOffice, getInactiveAccounts, searchByAttribute")
+        logger.info("  Security: endSessions, lockAccount, setPasswordMustChange, searchLoginHistory,")
+        logger.info("            auditPrivilegedAccounts, getEffectiveAttr")
+        logger.info("  Admin+: getGlobalConfig, getServerConfig, getPatchLevel, getCertificateInfo,")
+        logger.info("          queueAction, getServerStats, getLicenseInfo, getBackupStatus, getTwoFactorStatus")
+        if zimbra_config.enable_mail_read:
+            logger.info("  Cross-mailbox: searchAllMailboxes, removeMessages")
         if zimbra_config.enable_mail_read:
             logger.info("  Mail Read: searchMail, getMailDetail, getConversation,")
             logger.info("             getMailAttachment, listFolders")

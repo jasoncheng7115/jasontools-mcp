@@ -1,9 +1,9 @@
 # Zimbra MCP Server
 
-**Version:** 1.15.0
+**Version:** 1.16.0
 **Author:** Jason Cheng (co-created with Claude Code)
 **License:** MIT
-**Last Updated:** 2026-11-23
+**Last Updated:** 2026-12-06
 **Repository:** [github.com/jasoncheng7115/jasontools-mcp](https://github.com/jasoncheng7115/jasontools-mcp)
 **Language:** [English](README.md) · [繁體中文](README_zh-TW.md)
 
@@ -54,7 +54,7 @@ FastMCP-based integration for Zimbra Collaboration Suite, providing comprehensiv
 
 mcp_zimbra supports two authentication modes:
 
-### Admin Mode (46 base + 16 mail_read)
+### Admin Mode (61 base + 18 mail_read)
 
 Full access to all Zimbra administration tools. Mail read tools require `ZIMBRA_ENABLE_MAIL_READ=true`.
 
@@ -341,7 +341,7 @@ Endpoint: `http://<host>:<port>/mcp` (stateless — no session is kept between r
 | Tool | Description |
 |------|-------------|
 | `getQueueStat` | Get mail queue statistics by server |
-| `getQueueList` | List messages in mail queue |
+| `getQueueList` | List messages in mail queue (sender, recipients, reason) |
 | `searchMailQueue` | Search mail queue by sender or recipient |
 
 ### Statistics (2 tools)
@@ -357,19 +357,19 @@ Endpoint: `http://<host>:<port>/mcp` (stateless — no session is kept between r
 |------|-------------|
 | `getServerList` | Get list of all Zimbra servers |
 | `getServerStatus` | Get real-time service status for servers |
-| `getActiveSessions` | **⚡ NEW** - Get currently logged-in users (SOAP/IMAP/Admin sessions) |
+| `getActiveSessions` | Active sessions per protocol (SOAP/web/mobile, IMAP, POP3, admin); session list and per-account grouping |
 | `getDomainList` | Get list of all email domains |
 | `getDomainInfo` | Get detailed domain information |
 | `getCOSList` | Get list of Class of Service definitions |
 | `getCOSInfo` | Get detailed COS info with regex attribute filtering and pagination |
 | `countAccountByCOS` | **⚡ NEW** - Count accounts by COS with statistics |
-| `getVersionInfo` | **⚡ NEW** - Query Zimbra version information |
+| `getVersionInfo` | Mailbox service build plus the installed release and patch packages (host agent) |
 
 ### Rights & Permissions (3 tools)
 
 | Tool | Description |
 |------|-------------|
-| `getGrants` | **⚡ NEW** - Query rights/permissions granted to or by an entity |
+| `getGrants` | Rights granted on a target; without a name: every domain/COS/server, the global target, or one grantee everywhere |
 | `checkRight` | **⚡ NEW** - Check if a grantee has a specific right on a target |
 | `getDelegates` | **⚡ NEW** - Query delegate settings for an account |
 
@@ -381,7 +381,46 @@ Endpoint: `http://<host>:<port>/mcp` (stateless — no session is kept between r
 | `getAllForwardings` | List all accounts with mail forwarding rules |
 | `getAllOutOfOffice` | List all accounts with out-of-office auto-reply enabled |
 | `getInactiveAccounts` | List accounts inactive for N+ days |
-| `searchByAttribute` | Generic LDAP filter search for any attribute |
+| `searchByAttribute` | Generic LDAP filter search. Only values stored on the entry match; warns when a COS matches (inherited values are not found) |
+
+### Security Response (6 tools, admin)
+
+Write tools are dry runs unless `confirm=true`; every confirmed change goes to the audit log.
+
+| Tool | Description |
+|------|-------------|
+| `endSessions` | Log an account out everywhere: invalidates all its auth tokens (web, mobile, API) |
+| `lockAccount` | Lock an account (optionally ending its sessions); undo with `unlockAccount` |
+| `setPasswordMustChange` | Force a password change at next login (warns when the domain uses external LDAP/AD) |
+| `searchLoginHistory` | Logins, failures, lockouts with client IP, protocol and client from `audit.log`, with per-account/IP statistics (host agent); directory lockout data otherwise |
+| `auditPrivilegedAccounts` | Admin accounts and groups, `adminLoginAs` / `loginAs` grants, admins without recent logins |
+| `getEffectiveAttr` | The value an account really uses and where it comes from (account, COS, domain, global) |
+
+### Cross-Mailbox (2 tools, admin + mail_read)
+
+| Tool | Description |
+|------|-------------|
+| `searchAllMailboxes` | Find the same message in every mailbox by Message-ID, sender, subject or query (read only) |
+| `removeMessages` | Move those messages to Trash (default) or delete them for good; dry run first, `expected_count` aborts if the matches changed |
+
+### Server Administration (9 tools, admin)
+
+| Tool | Description |
+|------|-------------|
+| `getGlobalConfig` | Global configuration attributes matching a regex (secrets redacted) |
+| `getServerConfig` | A server's attributes matching a regex, with or without inherited values |
+| `getPatchLevel` | Installed release (`zmcontrol -v`), patch packages, component versions, patch history (host agent) |
+| `getCertificateInfo` | Certificate per service: subject, SAN, issuer, expiry, days left, same cert everywhere |
+| `queueAction` | Hold / release / requeue / delete queued messages by id, sender or recipient (dry run) |
+| `getServerStats` | Java heap, connections, caches, SOAP latency; host load, memory, disk (host agent) |
+| `getLicenseInfo` | Network Edition license type, validity, account limits and usage |
+| `getBackupStatus` | Network Edition backups: recent runs, results, backup disk space and target |
+| `getTwoFactorStatus` | 2FA per account and COS, accounts with app-specific passwords |
+
+> **Host agent:** `searchLoginHistory`, `getPatchLevel`, the certificate files and host load/disk come
+> from jt_zmmsgtrace 2.4.3 or later on the mail server (`/api/audit`, `/api/hostinfo`, `/api/certs`).
+> These endpoints refuse to answer while the jt_zmmsgtrace API key is still its shipped placeholder:
+> set `JT_ZMMSGTRACE_API_KEY` there (for example in a root-only systemd `EnvironmentFile`).
 
 ### Mail Search (12 tools)
 
@@ -507,7 +546,7 @@ separate jt_zmmsgtrace service rather than Zimbra's SOAP API.
 | `clear_cache` | Clear all cached API responses |
 | `cache_stats` | Get cache usage statistics |
 
-**Total: 62 tools in admin mode** (46 base + 16 mail_read) — 6 Account + 3 Distribution Lists + 3 Mail Queue + 2 Statistics + 9 System + 3 Rights + 5 Bulk Audit + 12 Mail Search (8† + saveDraft, listDrafts, deleteDraft, searchContacts) + 2 Mail Organize† + 6 Calendar & Tasks† + 1 Directory + 1 Advanced DL + 3 Utilities + 6 jt_zmmsgtrace
+**Total: 79 tools in admin mode** (61 base + 18 mail_read) — 6 Account + 3 Distribution Lists + 3 Mail Queue + 2 Statistics + 9 System + 3 Rights + 5 Bulk Audit + 6 Security Response + 2 Cross-Mailbox† + 9 Server Administration + 12 Mail Search (8† + saveDraft, listDrafts, deleteDraft, searchContacts) + 2 Mail Organize† + 6 Calendar & Tasks† + 1 Directory + 1 Advanced DL + 3 Utilities + 6 jt_zmmsgtrace
 **Total: 31 tools in user mode** (15 base + 16 mail_read) — 12 Mail Search + 2 Mail Organize† + 6 Calendar & Tasks† + 1 Directory + 3 Utilities + 1 Version + 6 jt_zmmsgtrace
 
 †Mail Read tools require `ZIMBRA_ENABLE_MAIL_READ=true`
@@ -632,7 +671,32 @@ export ZIMBRA_LOG_LEVEL=DEBUG
 
 ## 📜 Version History
 
-### v1.15.0 (2026-12-04) - Current
+### v1.16.0 (2026-12-06) - Current
+
+**FEATURE — security response and admin tools; FIX — seven admin tools**
+
+- Fixes:
+  - `getActiveSessions` always returned 0. It now gives per-protocol counts, each session with
+    created / last access, and per-account grouping.
+  - `getGrants` without `target_name` failed with HTTP 500. It now lists every domain, COS or
+    server, uses the global target for `global`, or one grantee's grants everywhere.
+  - `getQueueList` always failed and `searchMailQueue` reported success with no matches: the
+    queue request was malformed.
+  - `getMailboxStats` showed the server name as `N/A`.
+  - `getVersionInfo` showed `@@BUILD_PLATFORM@@` and only the mailbox service build. It now adds
+    the installed release and patch packages (host agent); the build host is `build_host`.
+  - `searchByAttribute` warns when a COS matches the filter: accounts that inherit the value from
+    their COS are not in the results.
+  - Admin SOAP faults return Zimbra's reason at once instead of three retries ending in `500`.
+- New tools (17): `endSessions`, `lockAccount`, `setPasswordMustChange`, `searchLoginHistory`,
+  `auditPrivilegedAccounts`, `getEffectiveAttr`, `searchAllMailboxes`, `removeMessages`,
+  `getGlobalConfig`, `getServerConfig`, `getPatchLevel`, `getCertificateInfo`, `queueAction`,
+  `getServerStats`, `getLicenseInfo`, `getBackupStatus`, `getTwoFactorStatus`.
+- Write tools are dry runs unless `confirm=true`, refuse the account the server logs in with, and
+  write every confirmed change to the audit log.
+- Host data needs jt_zmmsgtrace 2.4.3+ with a private API key.
+
+### v1.15.0 (2026-12-04)
 
 **FEATURE — change and delete drafts; FIX — Zimbra error reasons were lost**
 
