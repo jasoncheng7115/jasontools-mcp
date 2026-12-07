@@ -1,9 +1,9 @@
 # Zimbra MCP Server
 
-**版本：** 1.16.0
+**版本：** 1.17.0
 **作者：** Jason Cheng (與 Claude Code 共同建置)
 **授權：** MIT
-**最後更新：** 2026-12-06
+**最後更新：** 2026-12-07
 **儲存庫：** [github.com/jasoncheng7115/jasontools-mcp](https://github.com/jasoncheng7115/jasontools-mcp)
 **語言：** [English](README.md) · [繁體中文](README_zh-TW.md)
 
@@ -54,7 +54,7 @@
 
 mcp_zimbra 支援兩種認證模式：
 
-### 管理員模式 (61 個基本工具 + 18 個 mail_read 工具)
+### 管理員模式 (61 個基本工具 + 25 個 mail_read 工具)
 
 可完整使用所有 Zimbra 管理工具。信件讀取工具需要 `ZIMBRA_ENABLE_MAIL_READ=true`。
 
@@ -65,7 +65,7 @@ export ZIMBRA_ADMIN_PASS="admin_password"
 export ZIMBRA_ENABLE_MAIL_READ="true"   # Optional: enable mail read tools
 ```
 
-### 使用者模式 (15 個基本工具 + 16 個 mail_read 工具)
+### 使用者模式 (15 個基本工具 + 23 個 mail_read 工具)
 
 只能存取個人信箱。透過網頁用戶端 API 以一般使用者身分認證。
 
@@ -468,21 +468,34 @@ python3 mcp_zimbra.py --transport streamable-http --host 0.0.0.0 --port 8000 --a
 其餘收在「顯示剩餘的郵件資料夾」裡) 時，結果會帶 `warning` 建議換一個上層資料夾，但不會擋下。
 兩個工具都會記錄到 `ZIMBRA_AUDIT_LOG`。
 
-### 行事曆與工作 (6 個工具)
+### 行事曆與工作 (13 個工具)
 
 | 工具 | 說明 |
 |------|-------------|
 | `searchCalendar` | **⚡ 新增**：查詢日期範圍內的約會，可查所有行事曆或單一資料夾；會展開週期性事件 |
 | `getAppointment` | **⚡ 新增**：取得單一約會的完整內容：描述、參與者與回覆狀態、週期規則、附件 |
-| `searchTasks` | **⚡ 新增**：依資料夾、狀態與到期日篩選 Zimbra 工作 (Tasks) |
 | `createAppointment` | **⚡ 新增**：建立個人約會：主旨、開始／結束時間、地點、備註 (`notes`，或用 `description`)、行事曆、全天、提醒 |
 | `updateAppointment` | **⚡ 新增**：修改個人約會的主旨、時間、地點、備註 (`notes`，或用 `description`) 或提醒；支援 `dry_run` |
 | `deleteAppointment` | **⚡ 新增**：刪除個人約會 (需 `confirm=true`，否則只會預覽) |
+| `searchTasks` | **⚡ 更新**：依工作清單、狀態 (可多選、`open` 或中文名稱)、優先順序與到期日範圍篩選；回傳開始日、到期日、地點、優先順序、完成百分比 |
+| `getTask` | **⚡ 新增**：取得單一工作的完整內容：內文 (純文字與 HTML)、提醒、附件、分類與 X-property |
+| `createTask` | **⚡ 新增**：建立工作：主旨、地點、優先順序、工作清單、狀態、完成百分比、開始日／到期日、提醒、內文 (純文字或 HTML)、附件；以相同主旨重試會回傳既有的工作 |
+| `updateTask` | **⚡ 新增**：部分更新，只改有帶入的欄位；`append_notes` 會在內文最前面加上帶日期的進度紀錄；可新增或移除附件、移到其他清單 |
+| `moveTask` | **⚡ 新增**：把工作移到其他工作清單 |
+| `deleteTask` | **⚡ 新增**：把工作移到垃圾桶 (`dry_run` 預設為 true) |
+| `listTaskFolders` | **⚡ 新增**：列出工作清單與各清單的工作數 |
+| `createTaskFolder` | **⚡ 新增**：建立工作清單 |
 
 行事曆寫入預設只動主要的 `Calendar`。要修改或刪除其他行事曆 (共用或家人的行事曆) 中的約會，
 需要 `allow_other_calendar=true`；有參與者的約會一律拒絕，因為修改會寄信通知參與者。
 行事曆與草稿的寫入都會記錄在 `ZIMBRA_AUDIT_LOG`
 (預設為 `~/.local/state/mcp_zimbra/audit.jsonl`)。
+
+工作寫入：每個呼叫都要帶 `account`，都支援 `dry_run`，結果會從 Zimbra 讀回確認。
+`updateTask` 以工作目前的內容加上你帶入的欄位重寫，因此其他用戶端改過的內容都會保留，
+包括分類與 X-property (例如看板外掛記錄的欄位)。週期性工作與指派給其他人的工作一律拒絕。
+Zimbra 只有在同時有到期日時才會保存開始日，所以只給開始日會被拒絕。
+工作的寫入也會記錄在 `ZIMBRA_AUDIT_LOG`。
 
 `getAttachmentText` 需要伺服器上有 `pdftotext`／`pdfinfo` (poppler-utils)，OCR 則需要
 `tesseract` 與 `chi_tra` 語言資料 (`apt install poppler-utils tesseract-ocr
@@ -535,8 +548,8 @@ jt_zmmsgtrace 服務，而不是 Zimbra 的 SOAP API。
 | `clear_cache` | 清除所有快取的 API 回應 |
 | `cache_stats` | 取得快取使用統計 |
 
-**合計：管理員模式 79 個工具** (61 個基本 + 18 個 mail_read)：6 個帳號 + 3 個通訊群組 + 3 個郵件佇列 + 2 個統計 + 9 個系統 + 3 個權限 + 5 個批次稽核 + 6 個資安事件處理 + 2 個跨信箱† + 9 個伺服器管理 + 12 個信件搜尋 (8 個† + saveDraft、listDrafts、deleteDraft、searchContacts) + 2 個信件整理† + 6 個行事曆與工作† + 1 個目錄 + 1 個進階通訊群組 + 3 個公用工具 + 6 個 jt_zmmsgtrace
-**合計：使用者模式 31 個工具** (15 個基本 + 16 個 mail_read)：12 個信件搜尋 + 2 個信件整理† + 6 個行事曆與工作† + 1 個目錄 + 3 個公用工具 + 1 個版本 + 6 個 jt_zmmsgtrace
+**合計：管理員模式 86 個工具** (61 個基本 + 25 個 mail_read)：6 個帳號 + 3 個通訊群組 + 3 個郵件佇列 + 2 個統計 + 9 個系統 + 3 個權限 + 5 個批次稽核 + 6 個資安事件處理 + 2 個跨信箱† + 9 個伺服器管理 + 12 個信件搜尋 (8 個† + saveDraft、listDrafts、deleteDraft、searchContacts) + 2 個信件整理† + 13 個行事曆與工作† + 1 個目錄 + 1 個進階通訊群組 + 3 個公用工具 + 6 個 jt_zmmsgtrace
+**合計：使用者模式 38 個工具** (15 個基本 + 23 個 mail_read)：12 個信件搜尋 + 2 個信件整理† + 13 個行事曆與工作† + 1 個目錄 + 3 個公用工具 + 1 個版本 + 6 個 jt_zmmsgtrace
 
 †信件讀取工具需要 `ZIMBRA_ENABLE_MAIL_READ=true`
 
@@ -659,7 +672,16 @@ export ZIMBRA_LOG_LEVEL=DEBUG
 
 ## 📜 版本紀錄
 
-### v1.16.0 (2026-12-06) - 目前版本
+### v1.17.0 (2026-12-07) - 目前版本
+
+**新功能：工作 (Tasks) 寫入工具；修正：searchTasks 的開始日與到期日**
+
+- 新增：`createTask`、`updateTask`、`getTask`、`moveTask`、`deleteTask`、`listTaskFolders`、`createTaskFolder`
+- `updateTask` 為部分更新，會保留其他用戶端設定的分類與 X-property；`append_notes` 會在內文最前面加上帶日期的進度紀錄
+- 所有工作寫入都支援 `dry_run`、會讀回確認並寫入稽核記錄；`deleteTask` 是移到垃圾桶，未指定 `dry_run=false` 時只預覽
+- `searchTasks`：原本回報為「到期」的其實是開始日，到期日篩選也用錯欄位；現在 `start_date` 與 `due_date` 分開，篩選改用到期日。新增 `priority` 篩選；`status` 可多選，也接受 `open` 與中文名稱
+
+### v1.16.0 (2026-12-06)
 
 **新功能：資安事件處理與管理工具；修正：七個管理工具**
 

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-MCP server for Zimbra Collaboration Suite - v1.16.0
+MCP server for Zimbra Collaboration Suite - v1.17.0
 ===============================================================================
 Author: Jason Cheng (co-created with Claude Code)
 License: MIT
 Repository: https://github.com/jasoncheng7115/jasontools-mcp
 Created: 2025-01-27
-Updated: 2026-12-06
+Updated: 2026-12-07
 
 Reference:
 This implementation follows design patterns from mcp_wazuh_sample.py
@@ -16,6 +16,18 @@ FastMCP-based Zimbra integration providing comprehensive email system monitoring
 and analysis capabilities through natural language interactions.
 
 Version History:
+- v1.17.0 (2026-12-07): FEATURE - task write tools; FIX - searchTasks start/due dates
+                       - NEW: createTask, updateTask (partial update, append_notes progress
+                         log, add/remove attachments), getTask, moveTask, deleteTask (to Trash,
+                         dry run by default), listTaskFolders, createTaskFolder
+                       - updateTask keeps fields it is not given, including X-props and
+                         categories written by other clients; recurring or assigned tasks
+                         are refused
+                       - every task write supports dry_run, reads back, and is audit-logged
+                       - searchTasks: "due" was the START date; now start_date and due_date
+                         are separate and the due filters use the real due date; new
+                         priority filter; status accepts several values, "open" and
+                         Chinese names; returns location, tags, has_reminder
 - v1.16.0 (2026-12-06): FEATURE - security response and admin tools; FIX - five admin tools
   - FIX getActiveSessions: always returned 0 (parsed element names that DumpSessionsResponse does
     not use). Now per protocol counts, session list with created/last access, group by account.
@@ -1168,6 +1180,15 @@ USAGE_HINTS = {
     "clear_cache": "Cache auto-expires. Use this only when fresh data is critical.",
     "cache_stats": "Shows hit/miss ratio and entry count.",
     "getVersionInfo": "installed_release is the patch level actually installed; use getPatchLevel for details.",
+    # Tasks (v1.17.0)
+    "searchTasks": "Use getTask for full notes, reminder and attachments; updateTask to change a task.",
+    "getTask": "updateTask changes only the fields you pass; use append_notes for progress notes.",
+    "createTask": "Retrying with the same subject returns the existing unfinished task instead of a duplicate.",
+    "updateTask": "Run with dry_run=true first to see the changes; fields not passed are kept.",
+    "moveTask": "Use listTaskFolders for the exact list names.",
+    "deleteTask": "dry_run defaults to true; pass dry_run=false to move the tasks to Trash.",
+    "listTaskFolders": "Pass a list's path or id as `folder` to createTask, moveTask or searchTasks.",
+    "createTaskFolder": "The new list can be used right away as `folder` in createTask.",
     # Security response (v1.16.0)
     "searchAllMailboxes": "To remove the hits, call removeMessages with the same filters (dry run first).",
     "removeMessages": "Dry run first; then confirm=true with expected_count from the dry run.",
@@ -5247,6 +5268,16 @@ _PRIORITY_MAP = {"1": "high", "2": "high", "3": "high",
                  "7": "low", "8": "low", "9": "low"}
 
 
+def _ms_day(ms) -> Optional[str]:
+    """Epoch ms of an all-day task date -> 'YYYY-MM-DD' in local time."""
+    if ms in (None, "", "0"):
+        return None
+    try:
+        return datetime.fromtimestamp(int(ms) / 1000).strftime("%Y-%m-%d")
+    except (ValueError, TypeError, OSError):
+        return None
+
+
 def _ms_to_iso(ms) -> Optional[str]:
     """Convert Zimbra epoch-milliseconds to a local-time ISO 8601 string with offset."""
     if ms in (None, "", "0"):
@@ -6700,7 +6731,8 @@ def searchTasks(account: str,
                 due_after: Optional[str] = None,
                 query: Optional[str] = None,
                 limit: int = 50,
-                offset: int = 0) -> str:
+                offset: int = 0,
+                priority: Optional[str] = None) -> str:
     """Search an account's Zimbra Tasks. Use to review outstanding to-dos, or to cross-check a mail-derived task list against what is already recorded.
 
     Status and due-date filters are applied after fetching, because Zimbra's task search has no reliable server-side operator for them. Task folders are small so this stays cheap.
@@ -6708,14 +6740,17 @@ def searchTasks(account: str,
     Args:
         account: Target account email. Example: "user@example.com".
         folder: Limit to one task folder. Fuzzy match on name or path. Example: "Tasks/待辦", "維護期間專案". Default: all task folders.
-        status: Filter by state. Values: "needs-action", "in-progress", "completed", "deferred", "waiting". Default: all.
+        status: Filter by state. Values: "not-started"/"未開始" (also "needs-action"), "in-progress"/"進行中", "completed"/"已完成", "deferred"/"延後", "waiting"/"等待他人"; comma-separate several, or "open" for everything not completed. Default: all.
         due_before: Only tasks due on or before this date. Accepts YYYY-MM-DD, YYYY/MM/DD, MM/DD/YYYY. Tasks with no due date are excluded when set.
         due_after: Only tasks due on or after this date. Same formats and exclusion rule.
         query: Extra Zimbra search terms matched against subject and notes. Default: no term filter.
         limit: Max results after filtering. Default: 50. Range: 1-500.
         offset: Starting position for pagination. Default: 0.
+        priority: Filter by priority: "high"/"高", "normal"/"正常", "low"/"低"; comma-separate several. Default: all.
+
+    Each task has id, subject, location, status, percent_complete, priority, start_date, due_date, folder and the first part of the notes; use getTask for full notes, reminder and attachments.
     """
-    logger.info(f"Searching tasks for account={account}, folder={folder}, status={status}")
+    logger.info(f"Searching tasks for account={account}, folder={folder}, status={status}, priority={priority}")
 
     try:
         limit = max(1, min(int(limit), 500))
@@ -6723,14 +6758,31 @@ def searchTasks(account: str,
 
         wanted_status = None
         if status:
-            key = status.strip().lower()
-            wanted_status = _TASK_STATUS_ALIASES.get(key)
-            if wanted_status is None:
-                return tool_response({
-                    "status": "error",
-                    "message": f"Invalid status '{status}'. "
-                               f"Accepted: {', '.join(sorted(set(_TASK_STATUS_ALIASES)))}."
-                })
+            wanted_status = set()
+            for key in str(status).split(","):
+                key = key.strip().lower()
+                if not key:
+                    continue
+                if key in ("open", "未完成"):
+                    wanted_status |= {"NEED", "INPR", "DEFERRED", "WAITING"}
+                    continue
+                code = _TASK_STATUS_IN.get(key)
+                if code is None:
+                    return tool_response({
+                        "status": "error",
+                        "message": f"Invalid status '{key}'. Use not-started, in-progress, completed, deferred, waiting or open."
+                    })
+                wanted_status.add(code)
+        wanted_prio = None
+        if priority:
+            wanted_prio = set()
+            for key in str(priority).split(","):
+                if not key.strip():
+                    continue
+                code = _task_priority_code(key)
+                if code is None:
+                    return tool_response({"status": "error", "message": f"Invalid priority '{key}'. Use high, normal or low."})
+                wanted_prio.add(_PRIORITY_MAP[code])
 
         due_before_dt = None
         if due_before:
@@ -6780,17 +6832,22 @@ def searchTasks(account: str,
         tasks = []
         for task in root.findall(f'.//{{{ns_mail}}}task'):
             raw_status = task.get('status', '')
-            if wanted_status and raw_status != wanted_status:
+            if wanted_status and raw_status not in wanted_status:
+                continue
+            priority_v = task.get('priority', '')
+            if wanted_prio and _PRIORITY_MAP.get(priority_v, 'normal') not in wanted_prio:
                 continue
 
-            # A due date only exists when the user set one; Zimbra exposes it as
-            # an <inst s=...> on the task, and leaves <inst/> empty otherwise.
-            due_ms = None
+            # <inst s=...> is the START date; the due date is <inst dueDate=...>
+            # (before v1.17.0 the start date was reported as "due" by mistake).
+            due_ms = start_ms = None
             inst = task.find(f'{{{ns_mail}}}inst')
-            if inst is not None and inst.get('s'):
-                due_ms = int(inst.get('s'))
+            if inst is not None and inst.get('dueDate'):
+                due_ms = int(inst.get('dueDate'))
             elif task.get('dueDate'):
                 due_ms = int(task.get('dueDate'))
+            if inst is not None and inst.get('s'):
+                start_ms = int(inst.get('s'))
 
             if due_before_dt or due_after_dt:
                 if due_ms is None:
@@ -6804,15 +6861,23 @@ def searchTasks(account: str,
             frag_elem = task.find(f'{{{ns_mail}}}fr')
             priority = task.get('priority', '')
 
+            prio_name = _PRIORITY_MAP.get(priority, priority)
             tasks.append({
                 "id": task.get('id', ''),
                 "invId": task.get('invId', ''),
                 "subject": task.get('name', ''),
+                "location": task.get('loc', ''),
                 "status": _ITEM_STATUS_MAP.get(raw_status, raw_status),
+                "status_zh": _TASK_STATUS_ZH.get(raw_status, ''),
                 "percent_complete": int(task.get('percentComplete') or 0),
-                "priority": _PRIORITY_MAP.get(priority, priority),
+                "priority": prio_name,
+                "priority_zh": _TASK_PRIORITY_ZH.get(prio_name, ''),
                 "priority_value": priority,
+                "start_date": _ms_day(start_ms),
+                "due_date": _ms_day(due_ms),
                 "due": _ms_to_iso(due_ms),
+                "has_reminder": task.get('alarm') == '1' or task.find(f'{{{ns_mail}}}alarmData') is not None,
+                "tags": task.get('tn', '') or '',
                 "created": _ms_to_iso(task.get('d')),
                 "folder": folder_paths.get(_folder_num(task.get('l', '')), ''),
                 "notes": frag_elem.text if frag_elem is not None and frag_elem.text else '',
@@ -6826,6 +6891,7 @@ def searchTasks(account: str,
             "account": account,
             "folder_filter": matched_folders or (folder or "all task folders"),
             "status_filter": status or "all",
+            "priority_filter": priority or "all",
             "tasks": page,
             "count": len(page),
             "total_matched": total_matched,
@@ -6835,6 +6901,748 @@ def searchTasks(account: str,
     except Exception as e:
         logger.error(f"Failed to search tasks: {e}")
         return tool_response({"status": "error", "message": f"Failed to search tasks: {str(e)}"})
+
+
+# ======================= v1.17.0: task write tools =======================
+# Tasks are calendar items of type "task". Start and due dates are whole days (allDay=1),
+# the reminder is an absolute time. Every write here supports dry_run, reads the result
+# back from Zimbra, and is appended to the audit log.
+
+_TASK_DEFAULT_FOLDER_NUM = "15"       # the built-in "Tasks" list
+_TASK_TRASH_NUM = "3"
+
+_TASK_PRIORITY_IN = {
+    "high": "1", "高": "1", "1": "1",
+    "normal": "5", "medium": "5", "正常": "5", "普通": "5", "中": "5", "5": "5",
+    "low": "9", "低": "9", "9": "9",
+}
+_TASK_STATUS_IN = dict(_TASK_STATUS_ALIASES, **{
+    "not-started": "NEED", "notstarted": "NEED", "need": "NEED", "未開始": "NEED",
+    "inpr": "INPR", "進行中": "INPR",
+    "comp": "COMP", "已完成": "COMP", "完成": "COMP",
+    "延後": "DEFERRED", "延期": "DEFERRED",
+    "等待他人": "WAITING", "等待中": "WAITING", "等待": "WAITING",
+})
+_TASK_STATUS_ZH = {"NEED": "未開始", "INPR": "進行中", "COMP": "已完成", "DEFERRED": "延後", "WAITING": "等待他人"}
+_TASK_PRIORITY_ZH = {"high": "高", "normal": "正常", "low": "低"}
+
+
+def _task_status_code(value) -> Optional[str]:
+    if value is None:
+        return None
+    return _TASK_STATUS_IN.get(str(value).strip().lower())
+
+
+def _task_priority_code(value) -> Optional[str]:
+    if value is None:
+        return None
+    return _TASK_PRIORITY_IN.get(str(value).strip().lower())
+
+
+def _task_folders(account: str, include_trash: bool = False) -> list:
+    """Task lists; lists under Trash are left out unless include_trash (they still exist until emptied)."""
+    allf = _get_account_folders(account)
+    return [f for f in allf if f.get("view") == "task" and (include_trash or not _is_protected_folder(allf, f))]
+
+
+def _resolve_task_folder(account: str, ref, folders: Optional[list] = None):
+    """Task list by id, exact path, exact name, or a unique partial name. Returns (folder, error)."""
+    folders = folders if folders is not None else _task_folders(account)
+    if ref is None or not str(ref).strip():
+        f = next((x for x in folders if _folder_num(x["id"]) == _TASK_DEFAULT_FOLDER_NUM), None)
+        return (f, None) if f else (None, "The default 'Tasks' list was not found; pass folder.")
+    ref_s = str(ref).strip()
+    f = _resolve_folder_exact(folders, ref_s)
+    if f:
+        return f, None
+    wanted = ref_s.lower()
+    exact = [x for x in folders if x["name"].lower() == wanted]
+    if len(exact) == 1:
+        return exact[0], None
+    part = exact or [x for x in folders if wanted in x["name"].lower() or wanted in x["path"].lower()]
+    if len(part) == 1:
+        return part[0], None
+    return None, (f"Task list '{ref_s}' matched {len(part)} lists; pass the exact path or id. "
+                  f"Lists: {', '.join(x['path'] for x in folders)}")
+
+
+def _task_num(account: str, task_id, uuid: str = "") -> str:
+    """Item number of a task id ('<uuid>:44692', '44692' or the invId form '44692-44691')."""
+    raw = str(task_id or "").strip()
+    if not raw:
+        raise ValueError("task_id is required.")
+    if ":" in raw and uuid and raw.split(":")[0] != uuid:
+        raise ValueError(f"Task id '{raw}' belongs to a different mailbox than {account}.")
+    num = _folder_num(raw).split("-")[0]
+    if not num.isdigit():
+        raise ValueError(f"Invalid task id '{raw}'.")
+    return num
+
+
+def _task_date(value, field: str):
+    """'YYYY-MM-DD' (also '/' or MM/DD/YYYY) -> 'YYYYMMDD'; '' clears; None keeps."""
+    if value is None:
+        return None
+    s = str(value).strip()
+    if s == "" or s.lower() in ("none", "null", "clear"):
+        return ""
+    dt = _parse_search_date(s.replace("T", " ").split(" ")[0])
+    if dt is None:
+        raise ValueError(f"Invalid {field} '{value}'. Use YYYY-MM-DD.")
+    return dt.strftime("%Y%m%d")
+
+
+def _task_reminder(value, tz_name: str):
+    """'YYYY-MM-DD HH:MM' local time -> UTC 'YYYYMMDDTHHMMSSZ'; '' clears; None keeps."""
+    if value is None:
+        return None
+    s = str(value).strip()
+    if s == "" or s.lower() in ("none", "null", "clear"):
+        return ""
+    from zoneinfo import ZoneInfo
+    dt = _parse_appt_time(s, False)
+    if dt is None:
+        raise ValueError(f"Invalid reminder '{value}'. Use 'YYYY-MM-DD HH:MM'.")
+    return dt.replace(tzinfo=ZoneInfo(tz_name)).astimezone(ZoneInfo("UTC")).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _ymd_to_iso(d: str) -> Optional[str]:
+    d = str(d or "")[:8]
+    return f"{d[:4]}-{d[4:6]}-{d[6:8]}" if len(d) == 8 and d.isdigit() else None
+
+
+def _utc_to_local_iso(d: str, tz_name: str = "Asia/Taipei") -> Optional[str]:
+    from zoneinfo import ZoneInfo
+    try:
+        dt = datetime.strptime(d, "%Y%m%dT%H%M%SZ").replace(tzinfo=ZoneInfo("UTC"))
+        return dt.astimezone(ZoneInfo(tz_name)).strftime("%Y-%m-%d %H:%M")
+    except (ValueError, TypeError):
+        return None
+
+
+def _read_task(account: str, num: str) -> dict:
+    """Everything a task holds, plus the raw values needed to rewrite it unchanged."""
+    ns = 'urn:zimbraMail'
+    root = query_zimbra_mail_api(f'<GetTaskRequest xmlns="{ns}" id="{num}" includeContent="1"/>', account)
+    parse_zimbra_response(root, namespace=ns)
+    task = root.find(f'.//{{{ns}}}task')
+    if task is None:
+        raise ValueError(f"Task {num} not found in {account}.")
+    inv = task.find(f'{{{ns}}}inv')
+    comp = inv.find(f'{{{ns}}}comp') if inv is not None else None
+    if inv is None or comp is None:
+        raise ValueError(f"Task {num} has no task data.")
+    s_el, e_el = comp.find(f'{{{ns}}}s'), comp.find(f'{{{ns}}}e')
+    desc_el, html_el = comp.find(f'{{{ns}}}desc'), comp.find(f'{{{ns}}}descHtml')
+    reminder_utc = None
+    for trig in comp.iter(f'{{{ns}}}abs'):
+        reminder_utc = trig.get('d')
+        break
+    rel_reminder = next(iter(comp.iter(f'{{{ns}}}rel')), None) is not None
+    attachments = []
+    for mp in inv.iter(f'{{{ns}}}mp'):
+        if mp.get('filename'):
+            attachments.append({"part_id": mp.get('part', ''), "filename": mp.get('filename'),
+                                "content_type": mp.get('ct', ''), "size_bytes": int(mp.get('s') or 0)})
+    extra = []
+    for xp in comp.findall(f'{{{ns}}}xprop'):
+        params = "".join(f'<xparam name="{_xml_text(xa.get("name", ""))}" value="{_xml_text(xa.get("value", ""))}"/>'
+                         for xa in xp.findall(f'{{{ns}}}xparam'))
+        extra.append(f'<xprop name="{_xml_text(xp.get("name", ""))}" value="{_xml_text(xp.get("value", ""))}">{params}</xprop>')
+    categories = [c.text for c in comp.findall(f'{{{ns}}}category') if c.text]
+    extra += [f'<category>{_xml_text(c)}</category>' for c in categories]
+    status = comp.get('status', 'NEED')
+    prio = comp.get('priority', '5')
+    prio_name = _PRIORITY_MAP.get(prio, "normal")
+    full_id = task.get('id', num)
+    return {
+        "num": num,
+        "id": full_id,
+        # keep the mailbox uuid: in admin mode an unqualified id is looked up in the admin's own mailbox
+        "inv_id": f"{full_id}-{_folder_num(inv.get('id'))}",
+        "folder_num": _folder_num(task.get('l', '')),
+        "subject": comp.get('name', ''),
+        "location": comp.get('loc', ''),
+        "priority": prio_name,
+        "priority_zh": _TASK_PRIORITY_ZH.get(prio_name, ""),
+        "priority_value": prio,
+        "status": _ITEM_STATUS_MAP.get(status, status),
+        "status_zh": _TASK_STATUS_ZH.get(status, ""),
+        "status_code": status,
+        "percent_complete": int(comp.get('percentComplete') or 0),
+        "start_date": _ymd_to_iso(s_el.get('d')) if s_el is not None else None,
+        "due_date": _ymd_to_iso(e_el.get('d')) if e_el is not None else None,
+        "reminder": _utc_to_local_iso(reminder_utc) if reminder_utc else None,
+        "reminder_utc": reminder_utc,
+        "has_relative_reminder": rel_reminder,
+        "notes": desc_el.text if desc_el is not None and desc_el.text else '',
+        "notes_html": html_el.text if html_el is not None and html_el.text else '',
+        "attachments": attachments,
+        "created": _ms_to_iso(task.get('d') or comp.get('d')),
+        "completed": _ms_to_iso(comp.get('completed')) if comp.get('completed', '').isdigit() else comp.get('completed') or None,
+        "class": comp.get('class', 'PUB'),
+        "recurring": comp.find(f'{{{ns}}}recur') is not None,
+        "has_attendees": bool(comp.findall(f'{{{ns}}}at')),
+        "tags": task.get('tn', '') or '',
+        "categories": categories,
+        "x_props": {xp.get("name"): xp.get("value") for xp in comp.findall(f'{{{ns}}}xprop')},
+        "url": comp.get('url', ''),
+        "extra_xml": "".join(extra),
+    }
+
+
+def _task_public(t: dict, folders: list) -> dict:
+    paths = {_folder_num(f["id"]): f["path"] for f in folders}
+    keep = ("id", "subject", "location", "priority", "priority_zh", "status", "status_zh", "percent_complete",
+            "start_date", "due_date", "reminder", "notes", "notes_html", "attachments", "created", "completed", "tags",
+            "categories", "x_props")
+    out = {k: t.get(k) for k in keep}
+    out["folder"] = paths.get(t["folder_num"]) or ("Trash" if t["folder_num"] == _TASK_TRASH_NUM else t["folder_num"])
+    out["folder_id"] = t["folder_num"]
+    if t.get("has_relative_reminder") and not t.get("reminder"):
+        out["reminder"] = "relative (set in another client)"
+    if t.get("recurring"):
+        out["recurring"] = True
+    return out
+
+
+def _task_body_xml(notes: str, notes_html: str) -> str:
+    """<desc>/<descHtml> for the comp and the matching MIME body for the message."""
+    notes, notes_html = notes or '', notes_html or ''
+    desc = f"<desc>{_xml_text(notes)}</desc>" if notes else ""
+    if notes_html:
+        frag = _html_fragment(notes_html)
+        doc = f'<html><body><div style="font-family: arial, helvetica, sans-serif; font-size: 12pt; color: #000000">{frag}</div></body></html>'
+        desc += f"<descHtml>{_xml_text(doc)}</descHtml>"
+        mime = (f'<mp ct="multipart/alternative"><mp ct="text/plain"><content>{_xml_text(notes)}</content></mp>'
+                f'<mp ct="text/html"><content>{_xml_text(doc)}</content></mp></mp>')
+    else:
+        mime = f'<mp ct="text/plain"><content>{_xml_text(notes)}</content></mp>'
+    return desc, mime
+
+
+def _task_comp_xml(account: str, v: dict) -> str:
+    """One task component from merged values."""
+    loc = f' loc="{_xml_text(v["location"])}"' if v.get("location") else ' loc=""'
+    s = f'<s d="{v["start"]}"/>' if v.get("start") else ""
+    e = f'<e d="{v["due"]}"/>' if v.get("due") else ""
+    alarm = ""
+    if v.get("reminder_utc"):
+        alarm = (f'<alarm action="DISPLAY"><trigger><abs d="{v["reminder_utc"]}"/></trigger>'
+                 f'<desc>{_xml_text(v["subject"])}</desc></alarm>')
+    desc, _ = _task_body_xml(v.get("notes"), v.get("notes_html"))
+    return (f'<comp name="{_xml_text(v["subject"])}"{loc} priority="{v["priority"]}" '
+            f'percentComplete="{int(v["percent"])}" status="{v["status"]}" allDay="1" class="{v.get("class", "PUB")}">'
+            f'{s}{e}<or a="{_xml_text(account)}"/>{v.get("extra_xml", "")}{desc}{alarm}</comp>')
+
+
+def _task_attach_xml(account: str, new: Optional[list], keep: list, inv_id: str):
+    """<attach> for new uploads/message parts plus kept parts of the current version.
+    Returns (xml, names). Uploading happens only here, so call it after dry-run checks."""
+    aids, mps, names = [], [], []
+    for a in keep:
+        mps.append(f'<mp mid="{_xml_text(inv_id)}" part="{_xml_text(a["part_id"])}"/>')
+        names.append(a["filename"])
+    for att in new or []:
+        if att.get('content_base64'):
+            data = base64.b64decode(att['content_base64'])
+            if len(data) > _BASE64_MAX:
+                raise ValueError(f"{att.get('filename')} is over the {_BASE64_MAX} byte limit.")
+            fname = os.path.basename(att.get('filename') or 'attachment.bin')
+            aids.append(_upload_attachment(account, data, fname, att.get('content_type', '')))
+            names.append(fname)
+        elif att.get('msg_id') and att.get('part_id'):
+            mps.append(f'<mp mid="{_xml_text(att["msg_id"])}" part="{_xml_text(att["part_id"])}"/>')
+            names.append(f'{att["msg_id"]}#{att["part_id"]}')
+        else:
+            raise ValueError("Each attachment needs filename+content_base64, or msg_id+part_id.")
+    if not aids and not mps:
+        return "", names
+    aid_attr = f' aid="{",".join(aids)}"' if aids else ""
+    return f'<attach{aid_attr}>{"".join(mps)}</attach>', names
+
+
+def _check_attachments_arg(attachments) -> Optional[str]:
+    for att in attachments or []:
+        if not isinstance(att, dict) or not (att.get('content_base64') or (att.get('msg_id') and att.get('part_id'))):
+            return "Each attachment needs filename+content_base64, or msg_id+part_id."
+    return None
+
+
+def _status_percent(status: Optional[str], percent, cur_status: str, cur_percent: int):
+    """Keep status and percent consistent the way Zimbra web does."""
+    st = status or cur_status
+    pc = int(percent) if percent is not None else cur_percent
+    if status == "COMP" and percent is None:
+        pc = 100
+    elif percent is not None and int(percent) >= 100 and status is None:
+        st = "COMP"
+    elif status and status != "COMP" and percent is None and cur_percent >= 100:
+        pc = 0
+    return st, max(0, min(100, pc))
+
+
+@mail_read_tool()
+def listTaskFolders(account: str) -> str:
+    """List an account's task lists (folders with view=task) with their task counts. Use the returned path or id as `folder` in the other task tools.
+
+    Args:
+        account: Mailbox owner email. Example: "user@example.com".
+    """
+    try:
+        folders = _task_folders(account)
+        lists = [{"id": _folder_num(f["id"]), "name": f["name"], "path": f["path"], "task_count": f["count"],
+                  "default": _folder_num(f["id"]) == _TASK_DEFAULT_FOLDER_NUM} for f in folders]
+        return tool_response({"status": "success", "account": account, "task_lists": lists, "count": len(lists),
+                              "display_message": f"{len(lists)} task lists in {account}"})
+    except Exception as e:
+        logger.error(f"Failed to list task folders: {e}")
+        return tool_response({"status": "error", "message": f"Failed to list task folders: {e}"})
+
+
+@mail_read_tool()
+def createTaskFolder(account: str, name: str, parent: Optional[str] = None, dry_run: bool = False) -> str:
+    """Create a task list (a folder with view=task). If a list with that name already exists under the parent, it is returned (created=false).
+
+    Args:
+        account: Mailbox owner email. Example: "user@example.com".
+        name: List name; '/' is not allowed. Example: "客戶專案".
+        parent: Exact path or id of an existing task list to nest under. Default: top level, next to "Tasks".
+        dry_run: Only report what would be created. Default: false.
+    """
+    logger.info(f"createTaskFolder account={account} name={name} parent={parent} dry_run={dry_run}")
+    try:
+        name = str(name or "").strip()
+        if not name:
+            return tool_response({"status": "error", "message": "name is required."})
+        if "/" in name:
+            return tool_response({"status": "error", "message": "name must not contain '/'."})
+        folders = _get_account_folders(account)
+        if parent and str(parent).strip() not in ("", "/"):
+            par = _resolve_folder_exact([f for f in folders if f.get("view") == "task"], parent)
+            if par is None:
+                return tool_response({"status": "error", "message": f"Parent task list '{parent}' not found "
+                                      "(exact path or id). Use listTaskFolders."})
+            par_num, child_path = _folder_num(par["id"]), f"{par['path']}/{name}"
+        else:
+            par_num, child_path = "1", name
+        existing = next((f for f in folders if _norm_folder_path(f["path"]) == _norm_folder_path(child_path)), None)
+        if existing:
+            if existing.get("view") != "task":
+                return tool_response({"status": "error", "message": f"'{existing['path']}' already exists as a "
+                                      f"{existing.get('view') or 'mail'} folder."})
+            return tool_response({"status": "success", "created": False, "id": _folder_num(existing["id"]),
+                                  "path": existing["path"], "display_message": f"Task list '{existing['path']}' already exists"})
+        if dry_run:
+            return tool_response({"status": "dry_run", "created": False, "path": child_path,
+                                  "display_message": f"Dry run: would create task list '{child_path}'"})
+        root = query_zimbra_mail_api(f'<CreateFolderRequest xmlns="urn:zimbraMail"><folder name="{_xml_text(name)}" '
+                                     f'l="{par_num}" view="task" fie="1"/></CreateFolderRequest>', account)
+        parse_zimbra_response(root, namespace="urn:zimbraMail")
+        created = next((f for f in _get_account_folders(account)
+                        if _norm_folder_path(f["path"]) == _norm_folder_path(child_path)), None)
+        if created is None:
+            return tool_response({"status": "error", "message": f"Zimbra accepted the request but '{child_path}' was not found on read-back."})
+        _audit_write("createTaskFolder", account, {"folder_id": created["id"], "path": created["path"]})
+        return tool_response({"status": "success", "created": True, "id": _folder_num(created["id"]), "path": created["path"],
+                              "view": created.get("view"), "display_message": f"Created task list '{created['path']}'"})
+    except Exception as e:
+        logger.error(f"Failed to create task folder: {e}")
+        return tool_response({"status": "error", "message": f"Failed to create task folder: {e}"})
+
+
+@mail_read_tool()
+def getTask(account: str, task_id: str) -> str:
+    """Get one task in full: subject, location, priority, status, percent complete, start and due dates, reminder, notes (plain and HTML), attachments and task list.
+
+    Args:
+        account: Mailbox owner email. Example: "user@example.com".
+        task_id: Task id from searchTasks or createTask. Example: "4ef3bd6d-...:44692" or "44692".
+    """
+    try:
+        folders = _task_folders(account, include_trash=True)
+        num = _task_num(account, task_id, _mailbox_uuid(folders))
+        t = _read_task(account, num)
+        return tool_response({"status": "success", "account": account, "task": _task_public(t, folders),
+                              "display_message": f"Task '{t['subject']}' ({t['status']}, {t['percent_complete']}%)"})
+    except Exception as e:
+        logger.error(f"Failed to get task: {e}")
+        return tool_response({"status": "error", "message": f"Failed to get task: {e}"})
+
+
+@mail_read_tool()
+def createTask(account: str,
+               subject: str,
+               location: Optional[str] = None,
+               priority: str = "normal",
+               folder: Optional[str] = None,
+               status: str = "not-started",
+               percent_complete: Optional[int] = None,
+               start_date: Optional[str] = None,
+               due_date: Optional[str] = None,
+               reminder: Optional[str] = None,
+               notes: Optional[str] = None,
+               notes_html: Optional[str] = None,
+               attachments: Optional[List[Dict[str, str]]] = None,
+               timezone: str = "Asia/Taipei",
+               allow_duplicate: bool = False,
+               dry_run: bool = False) -> str:
+    """Create a task in a task list. Returns the task id and the task as read back from Zimbra.
+
+    A task list that already holds an unfinished task with the same subject returns that task (status "exists") instead of creating a second one, so a retried call is safe; set allow_duplicate=true to create anyway.
+
+    Args:
+        account: Mailbox owner email. Example: "user@example.com".
+        subject: Task subject. Example: "更新防火牆韌體".
+        location: Location. Default: none.
+        priority: "high"/"高", "normal"/"正常", "low"/"低". Default: "normal".
+        folder: Task list name, path or id (see listTaskFolders). Default: the built-in "Tasks".
+        status: "not-started"/"未開始", "in-progress"/"進行中", "completed"/"已完成", "deferred"/"延後", "waiting"/"等待他人". Default: "not-started".
+        percent_complete: 0-100. Default: 0 (100 when status is completed; status becomes completed at 100).
+        start_date: Start date "YYYY-MM-DD"; needs due_date (Zimbra drops a start date that has no due date). Default: none.
+        due_date: Due date "YYYY-MM-DD". Default: none.
+        reminder: Reminder date and time "YYYY-MM-DD HH:MM", local time in `timezone`. Default: none.
+        notes: Notes, plain text. Default: none.
+        notes_html: Notes as HTML (a fragment such as "<p>..</p><ul><li>..</li></ul>"); the plain text is taken from `notes` or converted from this. Default: none.
+        attachments: Files to attach; each {"filename": "x.pdf", "content_base64": "..."} or {"msg_id": "...", "part_id": "2"} (a file from a message). Default: none.
+        timezone: IANA time zone of `reminder`. Default: "Asia/Taipei".
+        allow_duplicate: Create even if an unfinished task with the same subject is in the list. Default: false.
+        dry_run: Only show what would be created. Default: false.
+    """
+    logger.info(f"createTask account={account} subject={subject} folder={folder} dry_run={dry_run}")
+    try:
+        if not subject or not str(subject).strip():
+            return tool_response({"status": "error", "message": "subject is required."})
+        subject = str(subject).strip()
+        prio = _task_priority_code(priority or "normal")
+        if prio is None:
+            return tool_response({"status": "error", "message": f"Invalid priority '{priority}'. Use high, normal or low."})
+        st = _task_status_code(status or "not-started")
+        if st is None:
+            return tool_response({"status": "error", "message": f"Invalid status '{status}'. Use not-started, in-progress, "
+                                  "completed, deferred or waiting."})
+        if percent_complete is not None and not 0 <= int(percent_complete) <= 100:
+            return tool_response({"status": "error", "message": "percent_complete must be 0-100."})
+        st, pc = _status_percent(st if status else None, percent_complete, st, 0)
+        start = _task_date(start_date, "start_date") or ""
+        due = _task_date(due_date, "due_date") or ""
+        if start and due and due < start:
+            return tool_response({"status": "error", "message": f"due_date ({due_date}) is before start_date ({start_date})."})
+        if start and not due:
+            return tool_response({"status": "error", "message": "Zimbra keeps a start date only together with a due date "
+                                  "(a start date alone is dropped). Give due_date too, or leave start_date out."})
+        rem = _task_reminder(reminder, timezone) or ""
+        err = _check_attachments_arg(attachments)
+        if err:
+            return tool_response({"status": "error", "message": err})
+        if notes_html and not notes:
+            notes = _html_to_text(notes_html)
+
+        folders = _task_folders(account)
+        fol, ferr = _resolve_task_folder(account, folder, folders)
+        if ferr:
+            return tool_response({"status": "error", "message": ferr})
+        fnum = _folder_num(fol["id"])
+
+        if not allow_duplicate:
+            root = query_zimbra_mail_api(f'<SearchRequest xmlns="urn:zimbraMail" types="task" limit="500">'
+                                         f'<query>inid:{fnum}</query></SearchRequest>', account)
+            parse_zimbra_response(root, namespace="urn:zimbraMail")
+            for tk in root.iter('{urn:zimbraMail}task'):
+                if tk.get('name', '').strip() == subject and tk.get('status') != 'COMP':
+                    existing = _read_task(account, _folder_num(tk.get('id')))
+                    return tool_response({"status": "exists", "message": "An unfinished task with the same subject is "
+                                          "already in this list; not created. Pass allow_duplicate=true to create another.",
+                                          "task": _task_public(existing, folders)})
+
+        values = {"subject": subject, "location": location or "", "priority": prio, "status": st, "percent": pc,
+                  "start": start, "due": due, "reminder_utc": rem, "notes": notes or "", "notes_html": notes_html or ""}
+        preview = {"subject": subject, "folder": fol["path"], "priority": _PRIORITY_MAP.get(prio), "status":
+                   _ITEM_STATUS_MAP.get(st), "percent_complete": pc, "start_date": _ymd_to_iso(start),
+                   "due_date": _ymd_to_iso(due), "reminder": reminder or None, "location": location or None,
+                   "notes_chars": len(notes or ""), "html": bool(notes_html),
+                   "attachments": [a.get("filename") or f'{a.get("msg_id")}#{a.get("part_id")}' for a in attachments or []]}
+        if dry_run:
+            return tool_response({"status": "dry_run", "account": account, "would_create": preview,
+                                  "display_message": f"Dry run: would create '{subject}' in {fol['path']}"})
+
+        attach_xml, attached = _task_attach_xml(account, attachments, [], "")
+        _, mime = _task_body_xml(values["notes"], values["notes_html"])
+        soap = (f'<CreateTaskRequest xmlns="urn:zimbraMail"><m l="{fnum}"><inv>{_task_comp_xml(account, values)}</inv>'
+                f'<su>{_xml_text(subject)}</su>{mime}{attach_xml}</m></CreateTaskRequest>')
+        root = query_zimbra_mail_api(soap, account)
+        parse_zimbra_response(root, namespace="urn:zimbraMail")
+        resp = root.find('.//{urn:zimbraMail}CreateTaskResponse')
+        new_id = resp.get('calItemId') if resp is not None else None
+        if not new_id:
+            return tool_response({"status": "error", "message": "Zimbra did not return a task id."})
+        t = _read_task(account, _folder_num(new_id))
+        _audit_write("createTask", account, {"task_id": t["id"], "subject": subject, "folder": fol["path"],
+                                             "attachments": attached or None})
+        return tool_response({"status": "success", "account": account, "task_id": t["id"],
+                              "task": _task_public(t, folders),
+                              "display_message": f"Created task '{subject}' in {fol['path']}"})
+    except Exception as e:
+        logger.error(f"Failed to create task: {e}")
+        return tool_response({"status": "error", "message": f"Failed to create task: {e}"})
+
+
+@mail_read_tool()
+def updateTask(account: str,
+               task_id: str,
+               subject: Optional[str] = None,
+               location: Optional[str] = None,
+               priority: Optional[str] = None,
+               folder: Optional[str] = None,
+               status: Optional[str] = None,
+               percent_complete: Optional[int] = None,
+               start_date: Optional[str] = None,
+               due_date: Optional[str] = None,
+               reminder: Optional[str] = None,
+               notes: Optional[str] = None,
+               notes_html: Optional[str] = None,
+               append_notes: Optional[str] = None,
+               attachments: Optional[List[Dict[str, str]]] = None,
+               remove_attachments: Optional[Union[str, List[str]]] = None,
+               timezone: str = "Asia/Taipei",
+               dry_run: bool = False) -> str:
+    """Change a task. Only the arguments you pass change; everything else (including notes and attachments) is kept.
+
+    Args:
+        account: Mailbox owner email. Example: "user@example.com".
+        task_id: Task id from searchTasks or createTask.
+        subject, location: New values ("" clears location).
+        priority: "high"/"高", "normal"/"正常", "low"/"低".
+        folder: Move to this task list (name, path or id).
+        status: "not-started"/"未開始", "in-progress"/"進行中", "completed"/"已完成", "deferred"/"延後", "waiting"/"等待他人". Completed sets 100% unless percent_complete is given.
+        percent_complete: 0-100; 100 also sets status completed unless status is given.
+        start_date, due_date: "YYYY-MM-DD"; "" removes the date. A start date needs a due date (Zimbra drops a start date alone).
+        reminder: "YYYY-MM-DD HH:MM" local time in `timezone`; "" removes the reminder.
+        notes: Replace the plain-text notes. With notes_html, replaces the HTML notes too.
+        notes_html: Replace the notes with this HTML (plain text converted from it unless notes is given).
+        append_notes: Progress note inserted at the top of the notes as "[YYYY-MM-DD HH:MM] text", keeping the existing notes below (HTML notes get it as a paragraph). Applied after notes/notes_html.
+        attachments: Files to add; each {"filename": "x.pdf", "content_base64": "..."} or {"msg_id": "...", "part_id": "2"}. Existing attachments are kept.
+        remove_attachments: Filenames or part ids to remove, or "all".
+        timezone: IANA time zone of `reminder` and of the append_notes timestamp. Default: "Asia/Taipei".
+        dry_run: Show the changes without writing. Default: false.
+    """
+    logger.info(f"updateTask account={account} task={task_id} dry_run={dry_run}")
+    try:
+        folders = _task_folders(account)
+        num = _task_num(account, task_id, _mailbox_uuid(folders))
+        cur = _read_task(account, num)
+        if cur["recurring"]:
+            return tool_response({"status": "error", "message": "This is a recurring task; change it in the Zimbra web client."})
+        if cur["has_attendees"]:
+            return tool_response({"status": "error", "message": "This task is assigned to other people; changing it "
+                                  "would send them updates. Change it in the Zimbra web client."})
+
+        prio = _task_priority_code(priority) if priority is not None else None
+        if priority is not None and prio is None:
+            return tool_response({"status": "error", "message": f"Invalid priority '{priority}'."})
+        st_in = _task_status_code(status) if status is not None else None
+        if status is not None and st_in is None:
+            return tool_response({"status": "error", "message": f"Invalid status '{status}'."})
+        if percent_complete is not None and not 0 <= int(percent_complete) <= 100:
+            return tool_response({"status": "error", "message": "percent_complete must be 0-100."})
+        st, pc = _status_percent(st_in, percent_complete, cur["status_code"], cur["percent_complete"])
+        start = _task_date(start_date, "start_date")
+        due = _task_date(due_date, "due_date")
+        rem = _task_reminder(reminder, timezone)
+        err = _check_attachments_arg(attachments)
+        if err:
+            return tool_response({"status": "error", "message": err})
+
+        new_folder = None
+        if folder is not None and str(folder).strip():
+            new_folder, ferr = _resolve_task_folder(account, folder, folders)
+            if ferr:
+                return tool_response({"status": "error", "message": ferr})
+            if _folder_num(new_folder["id"]) == cur["folder_num"]:
+                new_folder = None
+
+        txt, html_doc = cur["notes"], cur["notes_html"]
+        if notes_html is not None:
+            html_doc = notes_html
+            txt = notes if notes is not None else _html_to_text(notes_html)
+        elif notes is not None:
+            txt, html_doc = notes, ""
+        if append_notes and str(append_notes).strip():
+            from zoneinfo import ZoneInfo
+            stamp = datetime.now(ZoneInfo(timezone)).strftime("%Y-%m-%d %H:%M")
+            line = f"[{stamp}] {str(append_notes).strip()}"
+            txt = f"{line}\n\n{txt}" if txt else line
+            if html_doc:
+                html_doc = f"<p>{_text_to_html(line)}</p>{_html_fragment(html_doc)}"
+
+        rm = remove_attachments
+        rm_all = isinstance(rm, str) and rm.strip().lower() == "all"
+        rm_set = set() if rm_all or not rm else {x.strip() for x in (rm if isinstance(rm, list) else str(rm).split(",")) if x.strip()}
+        keep = [] if rm_all else [a for a in cur["attachments"] if a["filename"] not in rm_set and a["part_id"] not in rm_set]
+        removed = [a["filename"] for a in cur["attachments"] if a not in keep]
+
+        values = {
+            "subject": subject.strip() if subject is not None and subject.strip() else cur["subject"],
+            "location": location if location is not None else cur["location"],
+            "priority": prio or cur["priority_value"],
+            "status": st, "percent": pc,
+            "start": start if start is not None else (cur["start_date"] or "").replace("-", ""),
+            "due": due if due is not None else (cur["due_date"] or "").replace("-", ""),
+            "reminder_utc": rem if rem is not None else (cur["reminder_utc"] or ""),
+            "notes": txt, "notes_html": html_doc, "class": cur["class"],
+            "extra_xml": cur["extra_xml"],   # X-props and categories set by other clients are kept
+        }
+        if values["start"] and values["due"] and values["due"] < values["start"]:
+            return tool_response({"status": "error", "message": "due_date would be before start_date."})
+        if values["start"] and not values["due"]:
+            return tool_response({"status": "error", "message": "Zimbra keeps a start date only together with a due date, "
+                                  "so removing the due date would also drop the start date. Pass start_date=\"\" as well "
+                                  "to remove both, or give a new due_date."})
+
+        def show(k, v):
+            return _ymd_to_iso(v) if k in ("start_date", "due_date") and v else v
+        changes = {}
+        for k, old, new in (("subject", cur["subject"], values["subject"]), ("location", cur["location"], values["location"]),
+                            ("priority", cur["priority_value"], values["priority"]),
+                            ("status", cur["status_code"], values["status"]),
+                            ("percent_complete", cur["percent_complete"], values["percent"]),
+                            ("start_date", (cur["start_date"] or "").replace("-", ""), values["start"]),
+                            ("due_date", (cur["due_date"] or "").replace("-", ""), values["due"]),
+                            ("reminder", cur["reminder_utc"] or "", values["reminder_utc"])):
+            if str(old) != str(new):
+                if k == "priority":
+                    old, new = _PRIORITY_MAP.get(str(old), old), _PRIORITY_MAP.get(str(new), new)
+                if k == "status":
+                    old, new = _ITEM_STATUS_MAP.get(old, old), _ITEM_STATUS_MAP.get(new, new)
+                if k == "reminder":
+                    old, new = _utc_to_local_iso(old, timezone) if old else None, _utc_to_local_iso(new, timezone) if new else None
+                changes[k] = {"from": show(k, old) or None, "to": show(k, new) or None}
+        if txt != cur["notes"] or (html_doc or "") != (cur["notes_html"] or ""):
+            changes["notes"] = {"from_chars": len(cur["notes"]), "to_chars": len(txt),
+                                "prepended": f"[..] {str(append_notes).strip()}" if append_notes else None}
+        if attachments:
+            changes["attachments_added"] = [a.get("filename") or f'{a.get("msg_id")}#{a.get("part_id")}' for a in attachments]
+        if removed:
+            changes["attachments_removed"] = removed
+        if new_folder:
+            paths = {_folder_num(f["id"]): f["path"] for f in folders}
+            changes["folder"] = {"from": paths.get(cur["folder_num"], cur["folder_num"]), "to": new_folder["path"]}
+        if not changes:
+            return tool_response({"status": "unchanged", "message": "Nothing to change.", "task": _task_public(cur, folders)})
+        if dry_run:
+            return tool_response({"status": "dry_run", "account": account, "task_id": cur["id"],
+                                  "subject": cur["subject"], "changes": changes})
+
+        content_change = any(k != "folder" for k in changes)
+        if content_change:
+            attach_xml, _ = _task_attach_xml(account, attachments, keep, cur["inv_id"])
+            _, mime = _task_body_xml(values["notes"], values["notes_html"])
+            soap = (f'<ModifyTaskRequest xmlns="urn:zimbraMail" id="{cur["inv_id"]}" comp="0"><m><inv>'
+                    f'{_task_comp_xml(account, values)}</inv><su>{_xml_text(values["subject"])}</su>{mime}{attach_xml}'
+                    f'</m></ModifyTaskRequest>')
+            root = query_zimbra_mail_api(soap, account)
+            parse_zimbra_response(root, namespace="urn:zimbraMail")
+        if new_folder:
+            root = query_zimbra_mail_api(f'<ItemActionRequest xmlns="urn:zimbraMail"><action op="move" id="{num}" '
+                                         f'l="{_folder_num(new_folder["id"])}"/></ItemActionRequest>', account)
+            parse_zimbra_response(root, namespace="urn:zimbraMail")
+        t = _read_task(account, num)
+        _audit_write("updateTask", account, {"task_id": t["id"], "subject": t["subject"], "changes": changes})
+        return tool_response({"status": "success", "account": account, "changes": changes,
+                              "task": _task_public(t, _task_folders(account) if new_folder else folders),
+                              "display_message": f"Updated task '{t['subject']}': {', '.join(changes)}"})
+    except Exception as e:
+        logger.error(f"Failed to update task: {e}")
+        return tool_response({"status": "error", "message": f"Failed to update task: {e}"})
+
+
+def _task_ids_arg(task_ids) -> list:
+    ids = task_ids if isinstance(task_ids, list) else str(task_ids or "").split(",")
+    return [str(i).strip() for i in ids if str(i).strip()]
+
+
+@mail_read_tool()
+def moveTask(account: str, task_ids: Union[str, List[str]], folder: str, dry_run: bool = False) -> str:
+    """Move one or more tasks to another task list.
+
+    Args:
+        account: Mailbox owner email. Example: "user@example.com".
+        task_ids: Task id, comma-separated ids, or a list (from searchTasks / createTask).
+        folder: Target task list name, path or id (see listTaskFolders).
+        dry_run: Only show what would be moved. Default: false.
+    """
+    try:
+        ids = _task_ids_arg(task_ids)
+        if not ids:
+            return tool_response({"status": "error", "message": "task_ids is required."})
+        if len(ids) > 200:
+            return tool_response({"status": "error", "message": "At most 200 tasks per call."})
+        target, ferr = _resolve_task_folder(account, folder, _task_folders(account))
+        if ferr:
+            return tool_response({"status": "error", "message": ferr})
+        folders = _task_folders(account, include_trash=True)
+        uuid = _mailbox_uuid(folders)
+        tasks = [_read_task(account, _task_num(account, i, uuid)) for i in ids]
+        paths = {_folder_num(f["id"]): f["path"] for f in folders}
+        brief = [{"id": t["id"], "subject": t["subject"], "from": paths.get(t["folder_num"], t["folder_num"])} for t in tasks]
+        if dry_run:
+            return tool_response({"status": "dry_run", "to": target["path"], "tasks": brief,
+                                  "display_message": f"Dry run: would move {len(tasks)} task(s) to {target['path']}"})
+        tnum = _folder_num(target["id"])
+        root = query_zimbra_mail_api(f'<ItemActionRequest xmlns="urn:zimbraMail"><action op="move" '
+                                     f'id="{",".join(t["num"] for t in tasks)}" l="{tnum}"/></ItemActionRequest>', account)
+        parse_zimbra_response(root, namespace="urn:zimbraMail")
+        moved = [t for t in (_read_task(account, x["num"]) for x in tasks) if t["folder_num"] == tnum]
+        _audit_write("moveTask", account, {"to": target["path"], "tasks": brief})
+        return tool_response({"status": "success" if len(moved) == len(tasks) else "partial", "to": target["path"],
+                              "moved": len(moved), "requested": len(tasks), "tasks": brief,
+                              "display_message": f"Moved {len(moved)} of {len(tasks)} task(s) to {target['path']}"})
+    except Exception as e:
+        logger.error(f"Failed to move task: {e}")
+        return tool_response({"status": "error", "message": f"Failed to move task: {e}"})
+
+
+@mail_read_tool()
+def deleteTask(account: str, task_ids: Union[str, List[str]], dry_run: bool = True) -> str:
+    """Move one or more tasks to Trash (recoverable from Trash in the Zimbra web client). Without dry_run=false only lists what would be removed.
+
+    Args:
+        account: Mailbox owner email. Example: "user@example.com".
+        task_ids: Task id, comma-separated ids, or a list (from searchTasks / createTask).
+        dry_run: true lists the tasks only; pass false to move them to Trash. Default: true.
+    """
+    try:
+        ids = _task_ids_arg(task_ids)
+        if not ids:
+            return tool_response({"status": "error", "message": "task_ids is required."})
+        if len(ids) > 200:
+            return tool_response({"status": "error", "message": "At most 200 tasks per call."})
+        folders = _task_folders(account, include_trash=True)
+        uuid = _mailbox_uuid(folders)
+        tasks = [_read_task(account, _task_num(account, i, uuid)) for i in ids]
+        paths = {_folder_num(f["id"]): f["path"] for f in folders}
+        brief = [{"id": t["id"], "subject": t["subject"], "status": t["status"],
+                  "folder": paths.get(t["folder_num"], t["folder_num"])} for t in tasks]
+        if dry_run:
+            return tool_response({"status": "dry_run", "tasks": brief, "next_step": "Pass dry_run=false to move them to Trash.",
+                                  "display_message": f"Dry run: would move {len(tasks)} task(s) to Trash"})
+        root = query_zimbra_mail_api(f'<ItemActionRequest xmlns="urn:zimbraMail"><action op="trash" '
+                                     f'id="{",".join(t["num"] for t in tasks)}"/></ItemActionRequest>', account)
+        parse_zimbra_response(root, namespace="urn:zimbraMail")
+        trashed = 0
+        for t in tasks:
+            try:
+                if _read_task(account, t["num"])["folder_num"] == _TASK_TRASH_NUM:
+                    trashed += 1
+            except Exception:
+                pass
+        _audit_write("deleteTask", account, {"op": "trash", "tasks": brief})
+        return tool_response({"status": "success" if trashed == len(tasks) else "partial", "trashed": trashed,
+                              "requested": len(tasks), "tasks": brief,
+                              "display_message": f"Moved {trashed} of {len(tasks)} task(s) to Trash"})
+    except Exception as e:
+        logger.error(f"Failed to delete task: {e}")
+        return tool_response({"status": "error", "message": f"Failed to delete task: {e}"})
 
 
 _HTML_QUOTE_STYLE = "border-left:2px solid #1010FF;margin-left:5px;padding-left:5px;color:#000;"
@@ -9204,11 +10012,11 @@ if __name__ == "__main__":
     setup_http_session()
 
     logger.info("=" * 80)
-    logger.info("Zimbra Collaboration MCP Server v1.16.0")
+    logger.info("Zimbra Collaboration MCP Server v1.17.0")
     logger.info("=" * 80)
 
     # Calculate tool count based on feature toggles
-    mail_read_count = 16 if zimbra_config.enable_mail_read else 0
+    mail_read_count = 23 if zimbra_config.enable_mail_read else 0
     if zimbra_config.auth_mode == "user":
         tool_count = 15 + mail_read_count  # 15 base + mail_read
         logger.info(f"Available Tools ({tool_count} total, user mode: {zimbra_config.user_email}):")
@@ -9217,7 +10025,9 @@ if __name__ == "__main__":
             logger.info("             getMailAttachment, listFolders")
             logger.info("  Mail+: getMailDetails, getAttachmentText, waitForMail")
             logger.info("  Calendar: searchCalendar, getAppointment, createAppointment, updateAppointment,")
-            logger.info("            deleteAppointment, searchTasks")
+            logger.info("            deleteAppointment")
+            logger.info("  Tasks: searchTasks, getTask, createTask, updateTask, moveTask, deleteTask,")
+            logger.info("         listTaskFolders, createTaskFolder")
         else:
             logger.info("  Mail Read: DISABLED (set ZIMBRA_ENABLE_MAIL_READ=true to enable)")
         logger.info("  Mail Write: saveDraft, listDrafts, deleteDraft, searchContacts")
@@ -9251,7 +10061,9 @@ if __name__ == "__main__":
             logger.info("             getMailAttachment, listFolders")
             logger.info("  Mail+: getMailDetails, getAttachmentText, waitForMail")
             logger.info("  Calendar: searchCalendar, getAppointment, createAppointment, updateAppointment,")
-            logger.info("            deleteAppointment, searchTasks")
+            logger.info("            deleteAppointment")
+            logger.info("  Tasks: searchTasks, getTask, createTask, updateTask, moveTask, deleteTask,")
+            logger.info("         listTaskFolders, createTaskFolder")
         else:
             logger.info("  Mail Read: DISABLED (set ZIMBRA_ENABLE_MAIL_READ=true to enable)")
         logger.info("  Mail Write: saveDraft, listDrafts, deleteDraft, searchContacts")

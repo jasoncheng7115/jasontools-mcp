@@ -1,9 +1,9 @@
 # Zimbra MCP Server
 
-**Version:** 1.16.0
+**Version:** 1.17.0
 **Author:** Jason Cheng (co-created with Claude Code)
 **License:** MIT
-**Last Updated:** 2026-12-06
+**Last Updated:** 2026-12-07
 **Repository:** [github.com/jasoncheng7115/jasontools-mcp](https://github.com/jasoncheng7115/jasontools-mcp)
 **Language:** [English](README.md) · [繁體中文](README_zh-TW.md)
 
@@ -54,7 +54,7 @@ FastMCP-based integration for Zimbra Collaboration Suite, providing comprehensiv
 
 mcp_zimbra supports two authentication modes:
 
-### Admin Mode (61 base + 18 mail_read)
+### Admin Mode (61 base + 25 mail_read)
 
 Full access to all Zimbra administration tools. Mail read tools require `ZIMBRA_ENABLE_MAIL_READ=true`.
 
@@ -65,7 +65,7 @@ export ZIMBRA_ADMIN_PASS="admin_password"
 export ZIMBRA_ENABLE_MAIL_READ="true"   # Optional: enable mail read tools
 ```
 
-### User Mode (15 base + 16 mail_read)
+### User Mode (15 base + 23 mail_read)
 
 Personal mailbox access only. Authenticates as a regular user via the web client API.
 
@@ -476,22 +476,36 @@ targets, and there are no delete tools. When the parent folder has
 and hides the rest behind "Show remaining folders"), the result carries a `warning`
 suggesting a new parent; nothing is blocked. Both tools are recorded in `ZIMBRA_AUDIT_LOG`.
 
-### Calendar & Tasks (6 tools)
+### Calendar & Tasks (13 tools)
 
 | Tool | Description |
 |------|-------------|
 | `searchCalendar` | **⚡ NEW** - Appointments in a date range, all calendars or one folder; expands recurring events |
 | `getAppointment` | **⚡ NEW** - One appointment in full: description, attendees with reply status, recurrence, attachments |
-| `searchTasks` | **⚡ NEW** - Zimbra Tasks filtered by folder, status and due date |
 | `createAppointment` | **⚡ NEW** - Create a personal appointment: subject, start/end, location, notes (or `description`), calendar, all-day, reminder |
 | `updateAppointment` | **⚡ NEW** - Change subject, time, location, notes (or `description`) or reminder of a personal appointment; `dry_run` |
 | `deleteAppointment` | **⚡ NEW** - Delete a personal appointment (`confirm=true`; otherwise a preview) |
+| `searchTasks` | **⚡ UPDATED** - Tasks filtered by task list, status (several, `open`, or Chinese names), priority and due-date range; returns start and due dates, location, priority, percent complete |
+| `getTask` | **⚡ NEW** - One task in full: notes (text and HTML), reminder, attachments, categories and X-properties |
+| `createTask` | **⚡ NEW** - Create a task: subject, location, priority, task list, status, percent complete, start/due dates, reminder, notes (text or HTML), attachments; a retry with the same subject returns the existing task |
+| `updateTask` | **⚡ NEW** - Partial update: only the fields you pass change; `append_notes` adds a dated progress note at the top; add or remove attachments; move to another list |
+| `moveTask` | **⚡ NEW** - Move tasks to another task list |
+| `deleteTask` | **⚡ NEW** - Move tasks to Trash (`dry_run` defaults to true) |
+| `listTaskFolders` | **⚡ NEW** - Task lists with their task counts |
+| `createTaskFolder` | **⚡ NEW** - Create a task list |
 
 Calendar writes default to the main `Calendar`. Changing or deleting an appointment in any
 other calendar (a shared or family calendar) needs `allow_other_calendar=true`, and
 appointments with attendees are refused, because changing them would email the attendees.
 Calendar and draft writes are recorded in `ZIMBRA_AUDIT_LOG`
 (default `~/.local/state/mcp_zimbra/audit.jsonl`).
+
+Task writes: every call takes `account` and supports `dry_run`, and the result is read back
+from Zimbra. `updateTask` rewrites the task from its current values plus the fields you pass,
+so changes made by other clients are kept, including categories and X-properties (for example
+a kanban plugin's column). Recurring tasks and tasks assigned to other people are refused.
+Zimbra keeps a start date only together with a due date, so a start date alone is refused.
+Task writes are recorded in `ZIMBRA_AUDIT_LOG` as well.
 
 `getAttachmentText` needs `pdftotext` / `pdfinfo` (poppler-utils) on the server, and
 `tesseract` with the `chi_tra` language for OCR (`apt install poppler-utils tesseract-ocr
@@ -546,8 +560,8 @@ separate jt_zmmsgtrace service rather than Zimbra's SOAP API.
 | `clear_cache` | Clear all cached API responses |
 | `cache_stats` | Get cache usage statistics |
 
-**Total: 79 tools in admin mode** (61 base + 18 mail_read) — 6 Account + 3 Distribution Lists + 3 Mail Queue + 2 Statistics + 9 System + 3 Rights + 5 Bulk Audit + 6 Security Response + 2 Cross-Mailbox† + 9 Server Administration + 12 Mail Search (8† + saveDraft, listDrafts, deleteDraft, searchContacts) + 2 Mail Organize† + 6 Calendar & Tasks† + 1 Directory + 1 Advanced DL + 3 Utilities + 6 jt_zmmsgtrace
-**Total: 31 tools in user mode** (15 base + 16 mail_read) — 12 Mail Search + 2 Mail Organize† + 6 Calendar & Tasks† + 1 Directory + 3 Utilities + 1 Version + 6 jt_zmmsgtrace
+**Total: 86 tools in admin mode** (61 base + 25 mail_read) — 6 Account + 3 Distribution Lists + 3 Mail Queue + 2 Statistics + 9 System + 3 Rights + 5 Bulk Audit + 6 Security Response + 2 Cross-Mailbox† + 9 Server Administration + 12 Mail Search (8† + saveDraft, listDrafts, deleteDraft, searchContacts) + 2 Mail Organize† + 13 Calendar & Tasks† + 1 Directory + 1 Advanced DL + 3 Utilities + 6 jt_zmmsgtrace
+**Total: 38 tools in user mode** (15 base + 23 mail_read) — 12 Mail Search + 2 Mail Organize† + 13 Calendar & Tasks† + 1 Directory + 3 Utilities + 1 Version + 6 jt_zmmsgtrace
 
 †Mail Read tools require `ZIMBRA_ENABLE_MAIL_READ=true`
 
@@ -671,7 +685,16 @@ export ZIMBRA_LOG_LEVEL=DEBUG
 
 ## 📜 Version History
 
-### v1.16.0 (2026-12-06) - Current
+### v1.17.0 (2026-12-07) - Current
+
+**FEATURE — task write tools; FIX — searchTasks start/due dates**
+
+- New: `createTask`, `updateTask`, `getTask`, `moveTask`, `deleteTask`, `listTaskFolders`, `createTaskFolder`
+- `updateTask` is a partial update and keeps categories and X-properties set by other clients; `append_notes` adds a dated progress note at the top of the notes
+- Every task write supports `dry_run`, reads the task back, and is audit-logged; `deleteTask` moves to Trash and is a dry run unless `dry_run=false`
+- `searchTasks`: the date reported as "due" was the start date, and the due filters used it; now `start_date` and `due_date` are separate and the filters use the due date. New `priority` filter; `status` accepts several values, `open` and Chinese names
+
+### v1.16.0 (2026-12-06)
 
 **FEATURE — security response and admin tools; FIX — seven admin tools**
 
