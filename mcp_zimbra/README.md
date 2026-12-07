@@ -1,6 +1,6 @@
 # Zimbra MCP Server
 
-**Version:** 1.17.0
+**Version:** 1.17.1
 **Author:** Jason Cheng (co-created with Claude Code)
 **License:** MIT
 **Last Updated:** 2026-12-07
@@ -488,7 +488,7 @@ suggesting a new parent; nothing is blocked. Both tools are recorded in `ZIMBRA_
 | `searchTasks` | **⚡ UPDATED** - Tasks filtered by task list, status (several, `open`, or Chinese names), priority and due-date range; returns start and due dates, location, priority, percent complete |
 | `getTask` | **⚡ NEW** - One task in full: notes (text and HTML), reminder, attachments, categories and X-properties |
 | `createTask` | **⚡ NEW** - Create a task: subject, location, priority, task list, status, percent complete, start/due dates, reminder, notes (text or HTML), attachments; a retry with the same subject returns the existing task |
-| `updateTask` | **⚡ NEW** - Partial update: only the fields you pass change; `append_notes` adds a dated progress note at the top; add or remove attachments; move to another list |
+| `updateTask` | **⚡ NEW** - Partial update: only the fields you pass change; `append_notes` adds a dated progress line at the top (newest first, `---` above the original notes); add or remove attachments; move to another list |
 | `moveTask` | **⚡ NEW** - Move tasks to another task list |
 | `deleteTask` | **⚡ NEW** - Move tasks to Trash (`dry_run` defaults to true) |
 | `listTaskFolders` | **⚡ NEW** - Task lists with their task counts |
@@ -685,7 +685,15 @@ export ZIMBRA_LOG_LEVEL=DEBUG
 
 ## 📜 Version History
 
-### v1.17.0 (2026-12-07) - Current
+### v1.17.1 (2026-12-07) - Current
+
+**FIX — updateTask `append_notes` layout**
+
+- Progress lines are newest first with no blank line between them; the first one adds a `---` line above the original notes (none when the notes were empty)
+- HTML notes: one `<p>` per progress line and `<hr>` for the separator, inside the existing outer `<div>`; each update no longer wraps the notes in another `<div>`
+- Notes that already start with older progress lines get the new line on top; they are not reformatted
+
+### v1.17.0 (2026-12-07)
 
 **FEATURE — task write tools; FIX — searchTasks start/due dates**
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MCP server for Zimbra Collaboration Suite - v1.17.0
+MCP server for Zimbra Collaboration Suite - v1.17.1
 ===============================================================================
 Author: Jason Cheng (co-created with Claude Code)
 License: MIT
@@ -16,6 +16,11 @@ FastMCP-based Zimbra integration providing comprehensive email system monitoring
 and analysis capabilities through natural language interactions.
 
 Version History:
+- v1.17.1 (2026-12-07): FIX - updateTask append_notes layout
+                       - progress lines are newest first with no blank line between them;
+                         a "---" line (HTML: <hr>) separates them from the original notes
+                       - HTML: one <p> per progress line inside the existing outer <div>;
+                         each update no longer wraps the notes in another <div>
 - v1.17.0 (2026-12-07): FEATURE - task write tools; FIX - searchTasks start/due dates
                        - NEW: createTask, updateTask (partial update, append_notes progress
                          log, add/remove attachments), getTask, moveTask, deleteTask (to Trash,
@@ -7106,13 +7111,63 @@ def _task_public(t: dict, folders: list) -> dict:
     return out
 
 
+_TASK_PROGRESS_TXT = re.compile(r'^\s*\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]')
+_TASK_PROGRESS_HTML = re.compile(r'^\s*(?:<(?:p|div)\b[^>]*>\s*)+\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]', re.I)
+
+
+def _split_outer_div(frag: str):
+    """(open_tag, inner) when the whole fragment is one <div>..</div>, else None."""
+    frag = (frag or '').strip()
+    m = re.match(r'(?is)<div\b[^>]*>', frag)
+    if not m or not re.search(r'(?is)</div\s*>$', frag):
+        return None
+    depth = 0
+    for t in re.finditer(r'(?is)<(/?)div\b[^>]*>', frag):
+        depth += -1 if t.group(1) else 1
+        if depth == 0:
+            if t.end() != len(frag):
+                return None
+            return m.group(0), frag[m.end():t.start()]
+    return None
+
+
+def _task_prepend_progress(txt: str, html_doc: str, line: str):
+    """Insert one "[YYYY-MM-DD HH:MM] text" line at the top: newest first, one line each,
+    a --- line (HTML <hr>) before the original notes the first time."""
+    body = txt or ''
+    if not body.strip():
+        new_txt = line
+    elif _TASK_PROGRESS_TXT.match(body):
+        new_txt = f"{line}\n{body.lstrip()}"
+    else:
+        new_txt = f"{line}\n---\n{body}"
+    new_html = html_doc
+    if html_doc:
+        frag = _html_fragment(html_doc)
+        outer = _split_outer_div(frag)
+        open_tag, inner = outer if outer else (
+            '<div style="font-family: arial, helvetica, sans-serif; font-size: 12pt; color: #000000">', frag)
+        p = f"<p>{_text_to_html(line)}</p>"
+        plain = re.sub(r'(?is)<[^>]+>|&nbsp;', '', inner).strip()
+        if not plain:
+            inner = p
+        elif _TASK_PROGRESS_HTML.match(inner):
+            inner = p + inner.lstrip()
+        else:
+            inner = f"{p}<hr>{inner}"
+        new_html = f"{open_tag}{inner}</div>"
+    return new_txt, new_html
+
+
 def _task_body_xml(notes: str, notes_html: str) -> str:
     """<desc>/<descHtml> for the comp and the matching MIME body for the message."""
     notes, notes_html = notes or '', notes_html or ''
     desc = f"<desc>{_xml_text(notes)}</desc>" if notes else ""
     if notes_html:
         frag = _html_fragment(notes_html)
-        doc = f'<html><body><div style="font-family: arial, helvetica, sans-serif; font-size: 12pt; color: #000000">{frag}</div></body></html>'
+        if _split_outer_div(frag) is None:
+            frag = f'<div style="font-family: arial, helvetica, sans-serif; font-size: 12pt; color: #000000">{frag}</div>'
+        doc = f'<html><body>{frag}</body></html>'
         desc += f"<descHtml>{_xml_text(doc)}</descHtml>"
         mime = (f'<mp ct="multipart/alternative"><mp ct="text/plain"><content>{_xml_text(notes)}</content></mp>'
                 f'<mp ct="text/html"><content>{_xml_text(doc)}</content></mp></mp>')
@@ -7420,7 +7475,7 @@ def updateTask(account: str,
         reminder: "YYYY-MM-DD HH:MM" local time in `timezone`; "" removes the reminder.
         notes: Replace the plain-text notes. With notes_html, replaces the HTML notes too.
         notes_html: Replace the notes with this HTML (plain text converted from it unless notes is given).
-        append_notes: Progress note inserted at the top of the notes as "[YYYY-MM-DD HH:MM] text", keeping the existing notes below (HTML notes get it as a paragraph). Applied after notes/notes_html.
+        append_notes: Progress note inserted at the top of the notes as "[YYYY-MM-DD HH:MM] text" (newest first, one line each; the first one adds a "---" line, <hr> in HTML, above the original notes). Applied after notes/notes_html.
         attachments: Files to add; each {"filename": "x.pdf", "content_base64": "..."} or {"msg_id": "...", "part_id": "2"}. Existing attachments are kept.
         remove_attachments: Filenames or part ids to remove, or "all".
         timezone: IANA time zone of `reminder` and of the append_notes timestamp. Default: "Asia/Taipei".
@@ -7470,10 +7525,8 @@ def updateTask(account: str,
         if append_notes and str(append_notes).strip():
             from zoneinfo import ZoneInfo
             stamp = datetime.now(ZoneInfo(timezone)).strftime("%Y-%m-%d %H:%M")
-            line = f"[{stamp}] {str(append_notes).strip()}"
-            txt = f"{line}\n\n{txt}" if txt else line
-            if html_doc:
-                html_doc = f"<p>{_text_to_html(line)}</p>{_html_fragment(html_doc)}"
+            line = f"[{stamp}] {' '.join(str(append_notes).split())}"
+            txt, html_doc = _task_prepend_progress(txt, html_doc, line)
 
         rm = remove_attachments
         rm_all = isinstance(rm, str) and rm.strip().lower() == "all"
@@ -10012,7 +10065,7 @@ if __name__ == "__main__":
     setup_http_session()
 
     logger.info("=" * 80)
-    logger.info("Zimbra Collaboration MCP Server v1.17.0")
+    logger.info("Zimbra Collaboration MCP Server v1.17.1")
     logger.info("=" * 80)
 
     # Calculate tool count based on feature toggles
