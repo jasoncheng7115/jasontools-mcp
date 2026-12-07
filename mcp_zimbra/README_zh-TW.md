@@ -1,6 +1,6 @@
 # Zimbra MCP Server
 
-**版本：** 1.17.1
+**版本：** 1.18.0
 **作者：** Jason Cheng (與 Claude Code 共同建置)
 **授權：** MIT
 **最後更新：** 2026-12-07
@@ -468,7 +468,7 @@ python3 mcp_zimbra.py --transport streamable-http --host 0.0.0.0 --port 8000 --a
 其餘收在「顯示剩餘的郵件資料夾」裡) 時，結果會帶 `warning` 建議換一個上層資料夾，但不會擋下。
 兩個工具都會記錄到 `ZIMBRA_AUDIT_LOG`。
 
-### 行事曆與工作 (13 個工具)
+### 行事曆與工作 (15 個工具)
 
 | 工具 | 說明 |
 |------|-------------|
@@ -477,14 +477,16 @@ python3 mcp_zimbra.py --transport streamable-http --host 0.0.0.0 --port 8000 --a
 | `createAppointment` | **⚡ 新增**：建立個人約會：主旨、開始／結束時間、地點、備註 (`notes`，或用 `description`)、行事曆、全天、提醒 |
 | `updateAppointment` | **⚡ 新增**：修改個人約會的主旨、時間、地點、備註 (`notes`，或用 `description`) 或提醒；支援 `dry_run` |
 | `deleteAppointment` | **⚡ 新增**：刪除個人約會 (需 `confirm=true`，否則只會預覽) |
-| `searchTasks` | **⚡ 更新**：依工作清單、狀態 (可多選、`open` 或中文名稱)、優先順序與到期日範圍篩選；回傳開始日、到期日、地點、優先順序、完成百分比 |
+| `searchTasks` | **⚡ 更新**：依工作清單、狀態 (可多選、`open` 或中文名稱)、優先順序、標記 (任一或全部) 與到期日範圍篩選；回傳開始日、到期日、地點、優先順序、完成百分比、標記 |
 | `getTask` | **⚡ 新增**：取得單一工作的完整內容：內文 (純文字與 HTML)、提醒、附件、分類與 X-property |
-| `createTask` | **⚡ 新增**：建立工作：主旨、地點、優先順序、工作清單、狀態、完成百分比、開始日／到期日、提醒、內文 (純文字或 HTML)、附件；以相同主旨重試會回傳既有的工作 |
-| `updateTask` | **⚡ 新增**：部分更新，只改有帶入的欄位；`append_notes` 會在內文最前面加上帶日期的進度行（新的在上，與原本說明之間以 `---` 分隔）；可新增或移除附件、移到其他清單 |
+| `createTask` | **⚡ 新增**：建立工作：主旨、地點、優先順序、工作清單、狀態、完成百分比、開始日／到期日、提醒、內文 (純文字或 HTML)、附件、標記 (帳號裡沒有的標記會自動建立)；以相同主旨重試會回傳既有的工作 |
+| `updateTask` | **⚡ 新增**：部分更新，只改有帶入的欄位；`append_notes` 會在內文最前面加上帶日期的進度行（新的在上，與原本說明之間以 `---` 分隔）；可新增或移除附件；可整組設定、加上或移除標記；可移到其他清單 |
 | `moveTask` | **⚡ 新增**：把工作移到其他工作清單 |
 | `deleteTask` | **⚡ 新增**：把工作移到垃圾桶 (`dry_run` 預設為 true) |
 | `listTaskFolders` | **⚡ 新增**：列出工作清單與各清單的工作數 |
 | `createTaskFolder` | **⚡ 新增**：建立工作清單 |
+| `listTags` | **⚡ 新增**：列出帳號的標記、顏色與使用數 (與網頁版共用同一份標記) |
+| `createTag` | **⚡ 新增**：建立標記並設定顏色；已存在的標記會原樣回傳 |
 
 行事曆寫入預設只動主要的 `Calendar`。要修改或刪除其他行事曆 (共用或家人的行事曆) 中的約會，
 需要 `allow_other_calendar=true`；有參與者的約會一律拒絕，因為修改會寄信通知參與者。
@@ -548,8 +550,8 @@ jt_zmmsgtrace 服務，而不是 Zimbra 的 SOAP API。
 | `clear_cache` | 清除所有快取的 API 回應 |
 | `cache_stats` | 取得快取使用統計 |
 
-**合計：管理員模式 86 個工具** (61 個基本 + 25 個 mail_read)：6 個帳號 + 3 個通訊群組 + 3 個郵件佇列 + 2 個統計 + 9 個系統 + 3 個權限 + 5 個批次稽核 + 6 個資安事件處理 + 2 個跨信箱† + 9 個伺服器管理 + 12 個信件搜尋 (8 個† + saveDraft、listDrafts、deleteDraft、searchContacts) + 2 個信件整理† + 13 個行事曆與工作† + 1 個目錄 + 1 個進階通訊群組 + 3 個公用工具 + 6 個 jt_zmmsgtrace
-**合計：使用者模式 38 個工具** (15 個基本 + 23 個 mail_read)：12 個信件搜尋 + 2 個信件整理† + 13 個行事曆與工作† + 1 個目錄 + 3 個公用工具 + 1 個版本 + 6 個 jt_zmmsgtrace
+**合計：管理員模式 88 個工具** (61 個基本 + 27 個 mail_read)：6 個帳號 + 3 個通訊群組 + 3 個郵件佇列 + 2 個統計 + 9 個系統 + 3 個權限 + 5 個批次稽核 + 6 個資安事件處理 + 2 個跨信箱† + 9 個伺服器管理 + 12 個信件搜尋 (8 個† + saveDraft、listDrafts、deleteDraft、searchContacts) + 2 個信件整理† + 15 個行事曆與工作† + 1 個目錄 + 1 個進階通訊群組 + 3 個公用工具 + 6 個 jt_zmmsgtrace
+**合計：使用者模式 40 個工具** (15 個基本 + 25 個 mail_read)：12 個信件搜尋 + 2 個信件整理† + 15 個行事曆與工作† + 1 個目錄 + 3 個公用工具 + 1 個版本 + 6 個 jt_zmmsgtrace
 
 †信件讀取工具需要 `ZIMBRA_ENABLE_MAIL_READ=true`
 
@@ -672,7 +674,17 @@ export ZIMBRA_LOG_LEVEL=DEBUG
 
 ## 📜 版本紀錄
 
-### v1.17.1 (2026-12-07) - 目前版本
+### v1.18.0 (2026-12-07) - 目前版本
+
+**新功能：工作標記 (tags)；修正：資料夾與標記名稱含 emoji**
+
+- 新增：`listTags`、`createTag` (名稱與顏色)
+- `createTask`：新增 `tags`；帳號裡還沒有的標記會自動建立 (`tag_color` 指定顏色)
+- `updateTask`：`tags` 整組取代，`add_tags`、`remove_tags` 加上或移除；其他欄位保留不變
+- `searchTasks`：新增 `tags` 篩選，`tags_match` 可選任一或全部；`searchTasks` 與 `getTask` 回傳的標記改為名稱清單 (原本是空字串)
+- `createFolder`、`createTaskFolder` 與標記名稱遇到 emoji 等 4-byte 字元會直接回傳清楚的錯誤；Zimbra 無法在名稱中儲存這些字元，原本會回 `service.FAILURE`
+
+### v1.17.1 (2026-12-07)
 
 **修正：updateTask 的 `append_notes` 格式**
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MCP server for Zimbra Collaboration Suite - v1.17.1
+MCP server for Zimbra Collaboration Suite - v1.18.0
 ===============================================================================
 Author: Jason Cheng (co-created with Claude Code)
 License: MIT
@@ -16,6 +16,14 @@ FastMCP-based Zimbra integration providing comprehensive email system monitoring
 and analysis capabilities through natural language interactions.
 
 Version History:
+- v1.18.0 (2026-12-07): FEATURE - task tags; FIX - folder and tag names with emoji
+                       - NEW: listTags, createTag (name, color)
+                       - createTask: tags (missing tags are created, tag_color sets their color)
+                       - updateTask: tags (replace the set), add_tags, remove_tags
+                       - searchTasks: tags filter (tags_match any/all); searchTasks and getTask
+                         return tags as a list of names (was an empty string)
+                       - createFolder, createTaskFolder and tag names refuse characters outside
+                         the BMP (most emoji): Zimbra fails with service.FAILURE on them
 - v1.17.1 (2026-12-07): FIX - updateTask append_notes layout
                        - progress lines are newest first with no blank line between them;
                          a "---" line (HTML: <hr>) separates them from the original notes
@@ -1194,6 +1202,8 @@ USAGE_HINTS = {
     "deleteTask": "dry_run defaults to true; pass dry_run=false to move the tasks to Trash.",
     "listTaskFolders": "Pass a list's path or id as `folder` to createTask, moveTask or searchTasks.",
     "createTaskFolder": "The new list can be used right away as `folder` in createTask.",
+    "listTags": "Pass tag names as `tags` to createTask/updateTask or to the searchTasks tags filter.",
+    "createTag": "createTask and updateTask also create missing tags; use this to set a tag's color first.",
     # Security response (v1.16.0)
     "searchAllMailboxes": "To remove the hits, call removeMessages with the same filters (dry run first).",
     "removeMessages": "Dry run first; then confirm=true with expected_count from the dry run.",
@@ -5896,10 +5906,22 @@ def _mailbox_uuid(folders: list) -> str:
     return ""
 
 
+def _non_bmp_name_error(name: str, what: str) -> Optional[str]:
+    """Zimbra's database cannot store 4-byte UTF-8 characters (most emoji) in folder or tag names."""
+    bad = sorted({c for c in str(name or "") if ord(c) > 0xFFFF})
+    if not bad:
+        return None
+    return (f"{what} names cannot contain emoji or other 4-byte characters ({' '.join(bad)}): Zimbra rejects them "
+            f"with service.FAILURE. Remove them from the name; emoji are fine in subjects, locations and notes.")
+
+
 def _create_folder_core(account: str, parent_ref: str, name: str, dry_run: bool) -> dict:
     name = str(name or "").strip()
     if not name:
         return {"status": "error", "message": "name is required."}
+    emoji_err = _non_bmp_name_error(name, "Folder")
+    if emoji_err:
+        return {"status": "error", "message": emoji_err}
     if "/" in name:
         return {"status": "error", "message": "name must not contain '/'; create one level at a time."}
     folders = _get_account_folders(account)
@@ -6737,7 +6759,9 @@ def searchTasks(account: str,
                 query: Optional[str] = None,
                 limit: int = 50,
                 offset: int = 0,
-                priority: Optional[str] = None) -> str:
+                priority: Optional[str] = None,
+                tags: Optional[Union[str, List[str]]] = None,
+                tags_match: str = "any") -> str:
     """Search an account's Zimbra Tasks. Use to review outstanding to-dos, or to cross-check a mail-derived task list against what is already recorded.
 
     Status and due-date filters are applied after fetching, because Zimbra's task search has no reliable server-side operator for them. Task folders are small so this stays cheap.
@@ -6752,6 +6776,8 @@ def searchTasks(account: str,
         limit: Max results after filtering. Default: 50. Range: 1-500.
         offset: Starting position for pagination. Default: 0.
         priority: Filter by priority: "high"/"高", "normal"/"正常", "low"/"低"; comma-separate several. Default: all.
+        tags: Only tasks with these tags (names from listTags; list or comma-separated). Default: no tag filter.
+        tags_match: "any" (at least one of the tags) or "all" (every tag). Default: "any".
 
     Each task has id, subject, location, status, percent_complete, priority, start_date, due_date, folder and the first part of the notes; use getTask for full notes, reminder and attachments.
     """
@@ -6802,6 +6828,25 @@ def searchTasks(account: str,
             if due_after_dt is None:
                 return tool_response({"status": "error", "message": f"Invalid due_after '{due_after}'."})
 
+        tag_list = _tag_list_arg(tags) or []
+        unknown_tags = []
+        if tag_list:
+            match_all = str(tags_match or "any").strip().lower() in ("all", "全部")
+            if str(tags_match or "any").strip().lower() not in ("any", "all", "任一", "全部"):
+                return tool_response({"status": "error", "message": f"Invalid tags_match '{tags_match}'. Use any or all."})
+            known = {t["name"].lower(): t["name"] for t in _get_tags(account)}
+            unknown_tags = [x for x in tag_list if x.lower() not in known]
+            usable = [known[x.lower()] for x in tag_list if x.lower() in known]
+            if (match_all and unknown_tags) or not usable:
+                return tool_response({"status": "success", "account": account, "tasks": [], "count": 0,
+                                      "total_matched": 0, "unknown_tags": unknown_tags,
+                                      "display_message": f"No such tag: {', '.join(unknown_tags)} (see listTags)"})
+            for x in usable:
+                if '"' in x or '\\' in x:
+                    return tool_response({"status": "error", "message": f"Tag '{x}' cannot be used in a search."})
+            terms = [f'tag:"{x}"' for x in usable]
+            tag_clause = " ".join(terms) if match_all else ("(" + " OR ".join(terms) + ")" if len(terms) > 1 else terms[0])
+
         parts = []
         matched_folders = []
         if folder:
@@ -6813,6 +6858,8 @@ def searchTasks(account: str,
                 parts.append(all_clause)
         if query:
             parts.append(query)
+        if tag_list:
+            parts.append(tag_clause)
         search_query = " ".join(parts)
 
         query_xml = f"<query><![CDATA[{search_query}]]></query>" if search_query else ""
@@ -6882,7 +6929,7 @@ def searchTasks(account: str,
                 "due_date": _ms_day(due_ms),
                 "due": _ms_to_iso(due_ms),
                 "has_reminder": task.get('alarm') == '1' or task.find(f'{{{ns_mail}}}alarmData') is not None,
-                "tags": task.get('tn', '') or '',
+                "tags": [x for x in (task.get('tn') or '').split(',') if x],
                 "created": _ms_to_iso(task.get('d')),
                 "folder": folder_paths.get(_folder_num(task.get('l', '')), ''),
                 "notes": frag_elem.text if frag_elem is not None and frag_elem.text else '',
@@ -6897,6 +6944,8 @@ def searchTasks(account: str,
             "folder_filter": matched_folders or (folder or "all task folders"),
             "status_filter": status or "all",
             "priority_filter": priority or "all",
+            **({"tags_filter": {"tags": tag_list, "match": tags_match}, "unknown_tags": unknown_tags or None}
+               if tag_list else {}),
             "tasks": page,
             "count": len(page),
             "total_matched": total_matched,
@@ -7088,7 +7137,7 @@ def _read_task(account: str, num: str) -> dict:
         "class": comp.get('class', 'PUB'),
         "recurring": comp.find(f'{{{ns}}}recur') is not None,
         "has_attendees": bool(comp.findall(f'{{{ns}}}at')),
-        "tags": task.get('tn', '') or '',
+        "tags": [x for x in (task.get('tn') or '').split(',') if x],
         "categories": categories,
         "x_props": {xp.get("name"): xp.get("value") for xp in comp.findall(f'{{{ns}}}xprop')},
         "url": comp.get('url', ''),
@@ -7261,7 +7310,7 @@ def createTaskFolder(account: str, name: str, parent: Optional[str] = None, dry_
 
     Args:
         account: Mailbox owner email. Example: "user@example.com".
-        name: List name; '/' is not allowed. Example: "客戶專案".
+        name: List name; '/' and emoji (4-byte characters, which Zimbra cannot store in names) are not allowed. Example: "客戶專案".
         parent: Exact path or id of an existing task list to nest under. Default: top level, next to "Tasks".
         dry_run: Only report what would be created. Default: false.
     """
@@ -7272,6 +7321,9 @@ def createTaskFolder(account: str, name: str, parent: Optional[str] = None, dry_
             return tool_response({"status": "error", "message": "name is required."})
         if "/" in name:
             return tool_response({"status": "error", "message": "name must not contain '/'."})
+        emoji_err = _non_bmp_name_error(name, "Task list")
+        if emoji_err:
+            return tool_response({"status": "error", "message": emoji_err})
         folders = _get_account_folders(account)
         if parent and str(parent).strip() not in ("", "/"):
             par = _resolve_folder_exact([f for f in folders if f.get("view") == "task"], parent)
@@ -7341,7 +7393,9 @@ def createTask(account: str,
                attachments: Optional[List[Dict[str, str]]] = None,
                timezone: str = "Asia/Taipei",
                allow_duplicate: bool = False,
-               dry_run: bool = False) -> str:
+               dry_run: bool = False,
+               tags: Optional[Union[str, List[str]]] = None,
+               tag_color: Optional[str] = None) -> str:
     """Create a task in a task list. Returns the task id and the task as read back from Zimbra.
 
     A task list that already holds an unfinished task with the same subject returns that task (status "exists") instead of creating a second one, so a retried call is safe; set allow_duplicate=true to create anyway.
@@ -7363,6 +7417,8 @@ def createTask(account: str,
         timezone: IANA time zone of `reminder`. Default: "Asia/Taipei".
         allow_duplicate: Create even if an unfinished task with the same subject is in the list. Default: false.
         dry_run: Only show what would be created. Default: false.
+        tags: Tag names (list or comma-separated). Tags the account does not have yet are created. Example: ["報價", "PVE"]. Default: none.
+        tag_color: Color for tags created here: blue, cyan, green, purple, red, yellow, pink, gray, orange (or 藍 青 綠 紫 紅 黃 粉紅 灰 橘), 0-9 or "#RRGGBB". Existing tags keep their color. Default: Zimbra's default color.
     """
     logger.info(f"createTask account={account} subject={subject} folder={folder} dry_run={dry_run}")
     try:
@@ -7392,6 +7448,13 @@ def createTask(account: str,
             return tool_response({"status": "error", "message": err})
         if notes_html and not notes:
             notes = _html_to_text(notes_html)
+        tag_list = _tag_list_arg(tags) or []
+        _, cerr = _tag_color_arg(tag_color)
+        if cerr:
+            return tool_response({"status": "error", "message": cerr})
+        tag_names, tags_new, terr = _ensure_tags(account, tag_list, tag_color, dry_run=True) if tag_list else ([], [], None)
+        if terr:
+            return tool_response({"status": "error", "message": terr})
 
         folders = _task_folders(account)
         fol, ferr = _resolve_task_folder(account, folder, folders)
@@ -7416,7 +7479,8 @@ def createTask(account: str,
                    _ITEM_STATUS_MAP.get(st), "percent_complete": pc, "start_date": _ymd_to_iso(start),
                    "due_date": _ymd_to_iso(due), "reminder": reminder or None, "location": location or None,
                    "notes_chars": len(notes or ""), "html": bool(notes_html),
-                   "attachments": [a.get("filename") or f'{a.get("msg_id")}#{a.get("part_id")}' for a in attachments or []]}
+                   "attachments": [a.get("filename") or f'{a.get("msg_id")}#{a.get("part_id")}' for a in attachments or []],
+                   "tags": tag_names or None, "tags_to_create": tags_new or None}
         if dry_run:
             return tool_response({"status": "dry_run", "account": account, "would_create": preview,
                                   "display_message": f"Dry run: would create '{subject}' in {fol['path']}"})
@@ -7431,12 +7495,25 @@ def createTask(account: str,
         new_id = resp.get('calItemId') if resp is not None else None
         if not new_id:
             return tool_response({"status": "error", "message": "Zimbra did not return a task id."})
+        tag_err, tags_created = None, []
+        if tag_names:
+            try:
+                tag_names, tags_created, tag_err = _ensure_tags(account, tag_names, tag_color, dry_run=False)
+                if not tag_err:
+                    _apply_task_tags(account, _folder_num(new_id), tag_names, [])
+            except Exception as te:
+                tag_err = str(te)
         t = _read_task(account, _folder_num(new_id))
         _audit_write("createTask", account, {"task_id": t["id"], "subject": subject, "folder": fol["path"],
-                                             "attachments": attached or None})
-        return tool_response({"status": "success", "account": account, "task_id": t["id"],
-                              "task": _task_public(t, folders),
-                              "display_message": f"Created task '{subject}' in {fol['path']}"})
+                                             "attachments": attached or None, "tags": t["tags"] or None,
+                                             "tags_created": tags_created or None})
+        out = {"status": "success", "account": account, "task_id": t["id"], "task": _task_public(t, folders),
+               "display_message": f"Created task '{subject}' in {fol['path']}"}
+        if tags_created:
+            out["tags_created"] = tags_created
+        if tag_err:
+            out.update({"status": "partial", "message": f"Task created, but tagging failed: {tag_err}"})
+        return tool_response(out)
     except Exception as e:
         logger.error(f"Failed to create task: {e}")
         return tool_response({"status": "error", "message": f"Failed to create task: {e}"})
@@ -7460,7 +7537,11 @@ def updateTask(account: str,
                attachments: Optional[List[Dict[str, str]]] = None,
                remove_attachments: Optional[Union[str, List[str]]] = None,
                timezone: str = "Asia/Taipei",
-               dry_run: bool = False) -> str:
+               dry_run: bool = False,
+               tags: Optional[Union[str, List[str]]] = None,
+               add_tags: Optional[Union[str, List[str]]] = None,
+               remove_tags: Optional[Union[str, List[str]]] = None,
+               tag_color: Optional[str] = None) -> str:
     """Change a task. Only the arguments you pass change; everything else (including notes and attachments) is kept.
 
     Args:
@@ -7480,6 +7561,10 @@ def updateTask(account: str,
         remove_attachments: Filenames or part ids to remove, or "all".
         timezone: IANA time zone of `reminder` and of the append_notes timestamp. Default: "Asia/Taipei".
         dry_run: Show the changes without writing. Default: false.
+        tags: Replace all of the task's tags with these names (list or comma-separated); "" or [] removes every tag.
+        add_tags: Tag names to add, keeping the others. Tags the account does not have yet are created.
+        remove_tags: Tag names to remove from the task (the tags themselves are kept in the account).
+        tag_color: Color for tags created here (see createTask). Existing tags keep their color.
     """
     logger.info(f"updateTask account={account} task={task_id} dry_run={dry_run}")
     try:
@@ -7507,6 +7592,27 @@ def updateTask(account: str,
         err = _check_attachments_arg(attachments)
         if err:
             return tool_response({"status": "error", "message": err})
+        _, cerr = _tag_color_arg(tag_color)
+        if cerr:
+            return tool_response({"status": "error", "message": cerr})
+        cur_tags = list(cur["tags"])
+        target_tags = list(cur_tags)
+        if tags is not None:
+            target_tags = _tag_list_arg(tags) or []
+        for x in _tag_list_arg(add_tags) or []:
+            if x.lower() not in {y.lower() for y in target_tags}:
+                target_tags.append(x)
+        drop = {x.lower() for x in _tag_list_arg(remove_tags) or []}
+        target_tags = [x for x in target_tags if x.lower() not in drop]
+        tags_new = []
+        if target_tags:
+            target_tags, tags_new, terr = _ensure_tags(account, target_tags, tag_color, dry_run=True)
+            if terr:
+                return tool_response({"status": "error", "message": terr})
+        cur_low = {x.lower() for x in cur_tags}
+        tgt_low = {x.lower() for x in target_tags}
+        tags_add = [x for x in target_tags if x.lower() not in cur_low]
+        tags_remove = [x for x in cur_tags if x.lower() not in tgt_low]
 
         new_folder = None
         if folder is not None and str(folder).strip():
@@ -7580,13 +7686,16 @@ def updateTask(account: str,
         if new_folder:
             paths = {_folder_num(f["id"]): f["path"] for f in folders}
             changes["folder"] = {"from": paths.get(cur["folder_num"], cur["folder_num"]), "to": new_folder["path"]}
+        if tags_add or tags_remove:
+            changes["tags"] = {"from": cur_tags, "to": target_tags, "added": tags_add or None,
+                               "removed": tags_remove or None, "tags_to_create": tags_new or None}
         if not changes:
             return tool_response({"status": "unchanged", "message": "Nothing to change.", "task": _task_public(cur, folders)})
         if dry_run:
             return tool_response({"status": "dry_run", "account": account, "task_id": cur["id"],
                                   "subject": cur["subject"], "changes": changes})
 
-        content_change = any(k != "folder" for k in changes)
+        content_change = any(k not in ("folder", "tags") for k in changes)
         if content_change:
             attach_xml, _ = _task_attach_xml(account, attachments, keep, cur["inv_id"])
             _, mime = _task_body_xml(values["notes"], values["notes_html"])
@@ -7599,6 +7708,14 @@ def updateTask(account: str,
             root = query_zimbra_mail_api(f'<ItemActionRequest xmlns="urn:zimbraMail"><action op="move" id="{num}" '
                                          f'l="{_folder_num(new_folder["id"])}"/></ItemActionRequest>', account)
             parse_zimbra_response(root, namespace="urn:zimbraMail")
+        if "tags" in changes:
+            _, created_now, terr = _ensure_tags(account, tags_add, tag_color, dry_run=False) if tags_add else ([], [], None)
+            if terr:
+                return tool_response({"status": "error", "message": f"Other changes were saved, but tagging failed: {terr}"})
+            changes["tags"]["tags_to_create"] = None
+            if created_now:
+                changes["tags"]["tags_created"] = created_now
+            _apply_task_tags(account, num, tags_add, tags_remove)
         t = _read_task(account, num)
         _audit_write("updateTask", account, {"task_id": t["id"], "subject": t["subject"], "changes": changes})
         return tool_response({"status": "success", "account": account, "changes": changes,
@@ -7696,6 +7813,161 @@ def deleteTask(account: str, task_ids: Union[str, List[str]], dry_run: bool = Tr
     except Exception as e:
         logger.error(f"Failed to delete task: {e}")
         return tool_response({"status": "error", "message": f"Failed to delete task: {e}"})
+
+
+# ======================= v1.18.0: tags =======================
+# Zimbra tags are per mailbox; the kanban add-on and the web client read the same tags.
+_TAG_COLORS = ["default", "blue", "cyan", "green", "purple", "red", "yellow", "pink", "gray", "orange"]
+_TAG_COLORS_ZH = ["預設", "藍", "青", "綠", "紫", "紅", "黃", "粉紅", "灰", "橘"]
+_TAG_COLOR_IN = {name: str(i) for i, name in enumerate(_TAG_COLORS)}
+_TAG_COLOR_IN.update({name: str(i) for i, name in enumerate(_TAG_COLORS_ZH)})
+_TAG_COLOR_IN.update({str(i): str(i) for i in range(10)})
+_TAG_COLOR_IN.update({"grey": "8", "灰色": "8", "橙": "9", "橘色": "9", "橙色": "9", "藍色": "1", "青色": "2",
+                      "綠色": "3", "紫色": "4", "紅色": "5", "黃色": "6", "粉紅色": "7", "粉": "7"})
+
+
+def _tag_color_arg(color):
+    """(xml attribute, error) for a tag color given as a name, 0-9 or #RRGGBB."""
+    if color is None or not str(color).strip():
+        return "", None
+    c = str(color).strip().lower()
+    if re.fullmatch(r'#[0-9a-f]{6}', c):
+        return f' rgb="{c.upper()}"', None
+    if c in _TAG_COLOR_IN:
+        return f' color="{_TAG_COLOR_IN[c]}"', None
+    return "", (f"Invalid color '{color}'. Use blue, cyan, green, purple, red, yellow, pink, gray, orange "
+                "(藍 青 綠 紫 紅 黃 粉紅 灰 橘), 0-9, or #RRGGBB.")
+
+
+def _tag_list_arg(tags) -> Optional[list]:
+    """Tag names from a list or comma-separated string, trimmed, without case-insensitive duplicates."""
+    if tags is None:
+        return None
+    items = tags if isinstance(tags, list) else str(tags).split(",")
+    out, seen = [], set()
+    for x in items:
+        x = str(x).strip()
+        if x and x.lower() not in seen:
+            seen.add(x.lower())
+            out.append(x)
+    return out
+
+
+def _tag_name_error(name: str) -> Optional[str]:
+    if len(name) > 128:
+        return f"Tag name '{name[:30]}..' is longer than 128 characters."
+    if any(c in name for c in ',:"\\/') or any(ord(c) < 32 for c in name):
+        return f"Tag name '{name}' must not contain , : \" \\ / or control characters."
+    return _non_bmp_name_error(name, "Tag")
+
+
+def _get_tags(account: str) -> list:
+    ns = "urn:zimbraMail"
+    root = query_zimbra_mail_api(f'<GetTagRequest xmlns="{ns}"/>', account)
+    parse_zimbra_response(root, namespace=ns)
+    out = []
+    for t in root.iter(f'{{{ns}}}tag'):
+        col, rgb = t.get('color'), t.get('rgb')
+        idx = int(col) if col and col.isdigit() and int(col) < len(_TAG_COLORS) else (None if rgb else 0)
+        out.append({"id": _folder_num(t.get('id', '')), "name": t.get('name', ''),
+                    "color": _TAG_COLORS[idx] if idx is not None else rgb,
+                    "color_zh": _TAG_COLORS_ZH[idx] if idx is not None else None,
+                    "rgb": rgb, "item_count": int(t.get('n') or 0), "unread": int(t.get('u') or 0)})
+    return sorted(out, key=lambda x: x["name"].lower())
+
+
+def _ensure_tags(account: str, names: list, color, dry_run: bool):
+    """(names as stored in Zimbra, names created/to create, error). Existing tags match case-insensitively."""
+    cattr, cerr = _tag_color_arg(color)
+    if cerr:
+        return None, None, cerr
+    for n in names:
+        err = _tag_name_error(n)
+        if err:
+            return None, None, err
+    existing = {t["name"].lower(): t["name"] for t in _get_tags(account)}
+    resolved, missing = [], []
+    for n in names:
+        if n.lower() in existing:
+            resolved.append(existing[n.lower()])
+        else:
+            resolved.append(n)
+            missing.append(n)
+    if missing and not dry_run:
+        for n in missing:
+            root = query_zimbra_mail_api(f'<CreateTagRequest xmlns="urn:zimbraMail"><tag name="{_xml_text(n)}"{cattr}/>'
+                                         f'</CreateTagRequest>', account)
+            parse_zimbra_response(root, namespace="urn:zimbraMail")
+        _audit_write("createTag", account, {"tags": missing, "color": color or None})
+    return resolved, missing, None
+
+
+def _apply_task_tags(account: str, num: str, add: list, remove: list):
+    for op, names in (("tag", add), ("!tag", remove)):
+        for n in names or []:
+            root = query_zimbra_mail_api(f'<ItemActionRequest xmlns="urn:zimbraMail"><action op="{op}" id="{num}" '
+                                         f'tn="{_xml_text(n)}"/></ItemActionRequest>', account)
+            parse_zimbra_response(root, namespace="urn:zimbraMail")
+
+
+@mail_read_tool()
+def listTags(account: str) -> str:
+    """List the account's tags with their colors and how many items carry each. The same tags show in the Zimbra web client and the kanban add-on.
+
+    Args:
+        account: Mailbox owner email. Example: "user@example.com".
+    """
+    try:
+        tags = _get_tags(account)
+        return tool_response({"status": "success", "account": account, "tags": tags, "count": len(tags),
+                              "display_message": f"{len(tags)} tags in {account}"})
+    except Exception as e:
+        logger.error(f"Failed to list tags: {e}")
+        return tool_response({"status": "error", "message": f"Failed to list tags: {e}"})
+
+
+@mail_read_tool()
+def createTag(account: str, name: str, color: Optional[str] = None, dry_run: bool = False) -> str:
+    """Create a tag. If a tag with that name already exists (case-insensitive) it is returned unchanged (created=false).
+
+    Args:
+        account: Mailbox owner email. Example: "user@example.com".
+        name: Tag name; no , : " \\ / and no emoji (Zimbra cannot store 4-byte characters in names). Example: "報價".
+        color: blue, cyan, green, purple, red, yellow, pink, gray, orange (or 藍 青 綠 紫 紅 黃 粉紅 灰 橘), 0-9 or "#RRGGBB". Default: Zimbra's default color.
+        dry_run: Only report what would be created. Default: false.
+    """
+    logger.info(f"createTag account={account} name={name} color={color} dry_run={dry_run}")
+    try:
+        name = str(name or "").strip()
+        if not name:
+            return tool_response({"status": "error", "message": "name is required."})
+        err = _tag_name_error(name)
+        if err:
+            return tool_response({"status": "error", "message": err})
+        cattr, cerr = _tag_color_arg(color)
+        if cerr:
+            return tool_response({"status": "error", "message": cerr})
+        existing = next((t for t in _get_tags(account) if t["name"].lower() == name.lower()), None)
+        if existing:
+            out = {"status": "success", "created": False, "tag": existing,
+                   "display_message": f"Tag '{existing['name']}' already exists"}
+            if color:
+                out["note"] = "The existing tag keeps its color; change it in the Zimbra web client or the kanban add-on."
+            return tool_response(out)
+        if dry_run:
+            return tool_response({"status": "dry_run", "created": False, "name": name, "color": color or "default",
+                                  "display_message": f"Dry run: would create tag '{name}'"})
+        _, created, terr = _ensure_tags(account, [name], color, dry_run=False)
+        if terr:
+            return tool_response({"status": "error", "message": terr})
+        tag = next((t for t in _get_tags(account) if t["name"].lower() == name.lower()), None)
+        if tag is None:
+            return tool_response({"status": "error", "message": f"Zimbra accepted the request but tag '{name}' was not found on read-back."})
+        return tool_response({"status": "success", "created": True, "tag": tag,
+                              "display_message": f"Created tag '{tag['name']}' ({tag['color']})"})
+    except Exception as e:
+        logger.error(f"Failed to create tag: {e}")
+        return tool_response({"status": "error", "message": f"Failed to create tag: {e}"})
 
 
 _HTML_QUOTE_STYLE = "border-left:2px solid #1010FF;margin-left:5px;padding-left:5px;color:#000;"
@@ -10065,11 +10337,11 @@ if __name__ == "__main__":
     setup_http_session()
 
     logger.info("=" * 80)
-    logger.info("Zimbra Collaboration MCP Server v1.17.1")
+    logger.info("Zimbra Collaboration MCP Server v1.18.0")
     logger.info("=" * 80)
 
     # Calculate tool count based on feature toggles
-    mail_read_count = 23 if zimbra_config.enable_mail_read else 0
+    mail_read_count = 25 if zimbra_config.enable_mail_read else 0
     if zimbra_config.auth_mode == "user":
         tool_count = 15 + mail_read_count  # 15 base + mail_read
         logger.info(f"Available Tools ({tool_count} total, user mode: {zimbra_config.user_email}):")
@@ -10080,7 +10352,7 @@ if __name__ == "__main__":
             logger.info("  Calendar: searchCalendar, getAppointment, createAppointment, updateAppointment,")
             logger.info("            deleteAppointment")
             logger.info("  Tasks: searchTasks, getTask, createTask, updateTask, moveTask, deleteTask,")
-            logger.info("         listTaskFolders, createTaskFolder")
+            logger.info("         listTaskFolders, createTaskFolder, listTags, createTag")
         else:
             logger.info("  Mail Read: DISABLED (set ZIMBRA_ENABLE_MAIL_READ=true to enable)")
         logger.info("  Mail Write: saveDraft, listDrafts, deleteDraft, searchContacts")
@@ -10116,7 +10388,7 @@ if __name__ == "__main__":
             logger.info("  Calendar: searchCalendar, getAppointment, createAppointment, updateAppointment,")
             logger.info("            deleteAppointment")
             logger.info("  Tasks: searchTasks, getTask, createTask, updateTask, moveTask, deleteTask,")
-            logger.info("         listTaskFolders, createTaskFolder")
+            logger.info("         listTaskFolders, createTaskFolder, listTags, createTag")
         else:
             logger.info("  Mail Read: DISABLED (set ZIMBRA_ENABLE_MAIL_READ=true to enable)")
         logger.info("  Mail Write: saveDraft, listDrafts, deleteDraft, searchContacts")

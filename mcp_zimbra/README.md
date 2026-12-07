@@ -1,6 +1,6 @@
 # Zimbra MCP Server
 
-**Version:** 1.17.1
+**Version:** 1.18.0
 **Author:** Jason Cheng (co-created with Claude Code)
 **License:** MIT
 **Last Updated:** 2026-12-07
@@ -476,7 +476,7 @@ targets, and there are no delete tools. When the parent folder has
 and hides the rest behind "Show remaining folders"), the result carries a `warning`
 suggesting a new parent; nothing is blocked. Both tools are recorded in `ZIMBRA_AUDIT_LOG`.
 
-### Calendar & Tasks (13 tools)
+### Calendar & Tasks (15 tools)
 
 | Tool | Description |
 |------|-------------|
@@ -485,14 +485,16 @@ suggesting a new parent; nothing is blocked. Both tools are recorded in `ZIMBRA_
 | `createAppointment` | **⚡ NEW** - Create a personal appointment: subject, start/end, location, notes (or `description`), calendar, all-day, reminder |
 | `updateAppointment` | **⚡ NEW** - Change subject, time, location, notes (or `description`) or reminder of a personal appointment; `dry_run` |
 | `deleteAppointment` | **⚡ NEW** - Delete a personal appointment (`confirm=true`; otherwise a preview) |
-| `searchTasks` | **⚡ UPDATED** - Tasks filtered by task list, status (several, `open`, or Chinese names), priority and due-date range; returns start and due dates, location, priority, percent complete |
+| `searchTasks` | **⚡ UPDATED** - Tasks filtered by task list, status (several, `open`, or Chinese names), priority, tags (any or all) and due-date range; returns start and due dates, location, priority, percent complete, tags |
 | `getTask` | **⚡ NEW** - One task in full: notes (text and HTML), reminder, attachments, categories and X-properties |
-| `createTask` | **⚡ NEW** - Create a task: subject, location, priority, task list, status, percent complete, start/due dates, reminder, notes (text or HTML), attachments; a retry with the same subject returns the existing task |
-| `updateTask` | **⚡ NEW** - Partial update: only the fields you pass change; `append_notes` adds a dated progress line at the top (newest first, `---` above the original notes); add or remove attachments; move to another list |
+| `createTask` | **⚡ NEW** - Create a task: subject, location, priority, task list, status, percent complete, start/due dates, reminder, notes (text or HTML), attachments, tags (missing tags are created); a retry with the same subject returns the existing task |
+| `updateTask` | **⚡ NEW** - Partial update: only the fields you pass change; `append_notes` adds a dated progress line at the top (newest first, `---` above the original notes); add or remove attachments; set, add or remove tags; move to another list |
 | `moveTask` | **⚡ NEW** - Move tasks to another task list |
 | `deleteTask` | **⚡ NEW** - Move tasks to Trash (`dry_run` defaults to true) |
 | `listTaskFolders` | **⚡ NEW** - Task lists with their task counts |
 | `createTaskFolder` | **⚡ NEW** - Create a task list |
+| `listTags` | **⚡ NEW** - The account's tags with colors and item counts (the same tags the web client uses) |
+| `createTag` | **⚡ NEW** - Create a tag with a color; an existing tag is returned unchanged |
 
 Calendar writes default to the main `Calendar`. Changing or deleting an appointment in any
 other calendar (a shared or family calendar) needs `allow_other_calendar=true`, and
@@ -560,8 +562,8 @@ separate jt_zmmsgtrace service rather than Zimbra's SOAP API.
 | `clear_cache` | Clear all cached API responses |
 | `cache_stats` | Get cache usage statistics |
 
-**Total: 86 tools in admin mode** (61 base + 25 mail_read) — 6 Account + 3 Distribution Lists + 3 Mail Queue + 2 Statistics + 9 System + 3 Rights + 5 Bulk Audit + 6 Security Response + 2 Cross-Mailbox† + 9 Server Administration + 12 Mail Search (8† + saveDraft, listDrafts, deleteDraft, searchContacts) + 2 Mail Organize† + 13 Calendar & Tasks† + 1 Directory + 1 Advanced DL + 3 Utilities + 6 jt_zmmsgtrace
-**Total: 38 tools in user mode** (15 base + 23 mail_read) — 12 Mail Search + 2 Mail Organize† + 13 Calendar & Tasks† + 1 Directory + 3 Utilities + 1 Version + 6 jt_zmmsgtrace
+**Total: 88 tools in admin mode** (61 base + 27 mail_read) — 6 Account + 3 Distribution Lists + 3 Mail Queue + 2 Statistics + 9 System + 3 Rights + 5 Bulk Audit + 6 Security Response + 2 Cross-Mailbox† + 9 Server Administration + 12 Mail Search (8† + saveDraft, listDrafts, deleteDraft, searchContacts) + 2 Mail Organize† + 15 Calendar & Tasks† + 1 Directory + 1 Advanced DL + 3 Utilities + 6 jt_zmmsgtrace
+**Total: 40 tools in user mode** (15 base + 25 mail_read) — 12 Mail Search + 2 Mail Organize† + 15 Calendar & Tasks† + 1 Directory + 3 Utilities + 1 Version + 6 jt_zmmsgtrace
 
 †Mail Read tools require `ZIMBRA_ENABLE_MAIL_READ=true`
 
@@ -685,7 +687,17 @@ export ZIMBRA_LOG_LEVEL=DEBUG
 
 ## 📜 Version History
 
-### v1.17.1 (2026-12-07) - Current
+### v1.18.0 (2026-12-07) - Current
+
+**FEATURE — task tags; FIX — folder and tag names with emoji**
+
+- New: `listTags`, `createTag` (name and color)
+- `createTask`: `tags`; tags the account does not have yet are created (`tag_color` sets their color)
+- `updateTask`: `tags` replaces the set, `add_tags` and `remove_tags` change it; other fields are kept
+- `searchTasks`: `tags` filter with `tags_match` any/all; `searchTasks` and `getTask` return tags as a list of names (was an empty string)
+- `createFolder`, `createTaskFolder` and tag names refuse emoji and other 4-byte characters with a clear message; Zimbra cannot store them in names and failed with `service.FAILURE`
+
+### v1.17.1 (2026-12-07)
 
 **FIX — updateTask `append_notes` layout**
 
