@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Text-to-image via the ComfyUI API with FLUX.2 klein 4B (Apache-2.0, company use OK). Part of mcp_comfyui.
+usage: comfy-gen "prompt" [--image a.png --image b.png] [--keep-size] [-W 1536] [-H 1536] [--seed N] [-o out.png]
+                 [--comfy-url http://127.0.0.1:8188]
+Needs in ComfyUI: flux-2-klein-4b.safetensors (diffusion_models), qwen_3_4b.safetensors (text_encoders),
+flux2-vae.safetensors (vae). Prints saved file path(s); seed and time go to stderr.
+Version 1.0.0 - Jason Cheng (Jason Tools), MIT."""
+import argparse, json, random, time, urllib.request, urllib.parse, uuid, os, sys
+
+p = argparse.ArgumentParser()
+p.add_argument("prompt")
+p.add_argument("-W", "--width", type=int, default=1536)
+p.add_argument("-H", "--height", type=int, default=1536)
+p.add_argument("--model", choices=["klein"], default="klein")
+p.add_argument("--seed", type=int, default=None)
+p.add_argument("--negative", default="")
+p.add_argument("-o", "--output", default=None)
+p.add_argument("--image", action="append", default=[], help="reference image (repeatable, max 10); describe each in the prompt, e.g. 'the night market photo from image 1'")
+p.add_argument("--keep-size", action="store_true", help="output canvas follows image1 (edit mode) instead of -W/-H")
+p.add_argument("--comfy-url", default=os.environ.get("COMFY_URL", ""), help="ComfyUI base URL (default http://127.0.0.1:8188)")
+p.add_argument("--host", default=os.environ.get("COMFY_HOST", "127.0.0.1:8188"), help="host:port, used when --comfy-url is not set")
+a = p.parse_args()
+if len(a.image) > 10: sys.exit("max 10 reference images")
+seed = a.seed if a.seed is not None else random.randint(0, 2**48)
+
+def klein_graph():
+ g = {
+  "unet": {"class_type": "UNETLoader", "inputs": {"unet_name": "flux-2-klein-4b.safetensors", "weight_dtype": "default"}},
+  "clip": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen_3_4b.safetensors", "type": "flux2", "device": "default"}},
+  "vae": {"class_type": "VAELoader", "inputs": {"vae_name": "flux2-vae.safetensors"}},
+  "pos": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["clip", 0], "text": a.prompt}},
+  "neg": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["pos", 0]}},
+  "latent": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": a.width, "height": a.height, "batch_size": 1}},
+  "sigmas": {"class_type": "Flux2Scheduler", "inputs": {"steps": 4, "width": a.width, "height": a.height}},
+  "noise": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
+  "guider": {"class_type": "CFGGuider", "inputs": {"model": ["unet", 0], "positive": ["pos", 0], "negative": ["neg", 0], "cfg": 1.0}},
+  "sampler": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+  "sample": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["noise", 0], "guider": ["guider", 0], "sampler": ["sampler", 0], "sigmas": ["sigmas", 0], "latent_image": ["latent", 0]}},
+  "decode": {"class_type": "VAEDecode", "inputs": {"samples": ["sample", 0], "vae": ["vae", 0]}},
+  "save": {"class_type": "SaveImage", "inputs": {"images": ["decode", 0], "filename_prefix": "comfy-gen"}},
+ }
+ return g
+
+g = klein_graph()
+
+base = (a.comfy_url or f"http://{a.host}").rstrip("/")
+def upload(path):
+  bnd = uuid.uuid4().hex
+  name = f"cg-{uuid.uuid4().hex[:12]}{os.path.splitext(path)[1] or '.png'}"
+  body = (f"--{bnd}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode() + open(path, "rb").read() + f"\r\n--{bnd}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n--{bnd}--\r\n".encode()
+  r = urllib.request.Request(base + "/upload/image", data=body, headers={"Content-Type": f"multipart/form-data; boundary={bnd}"})
+  d = json.loads(urllib.request.urlopen(r, timeout=120).read())
+  return (d.get("subfolder") + "/" if d.get("subfolder") else "") + d["name"]
+try:
+  refs = [upload(path) for path in a.image]
+except OSError as e:
+  sys.exit(f"image upload failed: {e}")
+for i, name in enumerate(refs, 1):
+  g[f"img{i}"] = {"class_type": "LoadImage", "inputs": {"image": name}}
+  # FLUX.2: scale to ~1MP, VAE-encode, chain ReferenceLatent on both positive and negative
+  g[f"scale{i}"] = {"class_type": "ImageScaleToTotalPixels", "inputs": {"image": [f"img{i}", 0], "upscale_method": "lanczos", "megapixels": 1.0, "resolution_steps": 16}}
+  g[f"ref{i}"] = {"class_type": "VAEEncode", "inputs": {"pixels": [f"scale{i}", 0], "vae": ["vae", 0]}}
+  g[f"rpos{i}"] = {"class_type": "ReferenceLatent", "inputs": {"conditioning": ["pos" if i == 1 else f"rpos{i-1}", 0], "latent": [f"ref{i}", 0]}}
+  g[f"rneg{i}"] = {"class_type": "ReferenceLatent", "inputs": {"conditioning": ["neg" if i == 1 else f"rneg{i-1}", 0], "latent": [f"ref{i}", 0]}}
+if refs:
+  g["guider"]["inputs"]["positive"] = [f"rpos{len(refs)}", 0]
+  g["guider"]["inputs"]["negative"] = [f"rneg{len(refs)}", 0]
+  if a.keep_size:
+    g["size"] = {"class_type": "GetImageSize", "inputs": {"image": ["scale1", 0]}}
+    for n in ("latent", "sigmas"):
+      g[n]["inputs"]["width"] = ["size", 0]; g[n]["inputs"]["height"] = ["size", 1]
+def req(path, data=None):
+  r = urllib.request.Request(base + path, data=json.dumps(data).encode() if data else None, headers={"Content-Type": "application/json"})
+  return urllib.request.urlopen(r, timeout=30).read()
+try:
+  pid = json.loads(req("/prompt", {"prompt": g, "client_id": str(uuid.uuid4())}))["prompt_id"]
+except urllib.error.HTTPError as e:
+  sys.exit("ComfyUI error: " + e.read().decode()[:2000])
+except OSError as e:
+  sys.exit(f"ComfyUI not reachable at {base} ({e}); is ComfyUI running?")
+t0 = time.time()
+while True:
+  h = json.loads(req(f"/history/{pid}"))
+  if pid in h:
+    st = h[pid].get("status", {})
+    if st.get("status_str") == "error":
+      sys.exit("generation failed: " + json.dumps(st.get("messages", []))[-2000:])
+    if st.get("completed"): break
+  if time.time() - t0 > 1800: sys.exit("timeout")
+  time.sleep(1)
+for img in h[pid]["outputs"]["save"]["images"]:
+  q = urllib.parse.urlencode(img)
+  data = urllib.request.urlopen(f"{base}/view?{q}", timeout=60).read()
+  out = a.output or os.path.join(os.getcwd(), img["filename"])
+  open(out, "wb").write(data)
+  print(out)
+print(f"seed={seed} time={time.time()-t0:.1f}s", file=sys.stderr)

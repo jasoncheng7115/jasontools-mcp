@@ -1,5 +1,6 @@
 # Jason Tools MCP Server
 
+* ComfyUI (image generation)
 * Graylog
 * LibreNMS
 * Odoo
