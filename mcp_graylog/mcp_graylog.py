@@ -26,9 +26,13 @@ Technical Capabilities:
 - Time snapshot for batch queries to prevent time drift
 
 Author: Jason Cheng (Jason Tools)
-Version: 1.14.0
+Version: 1.14.1
 License: MIT
 Repository: https://github.com/jasoncheng7115/jasontools-mcp
+
+Changes in 1.14.1:
+- A match-all query written as "" or "*:*" together with streams became "() AND streams:<id>",
+  which Graylog rejects with 500; every match-all form now becomes just the stream clause.
 
 Changes in 1.14.0:
 - Several streams in one call returned nothing: the stream clause was written as
@@ -270,7 +274,7 @@ from mcp.types import Resource, Tool, TextContent, ImageContent, EmbeddedResourc
 import mcp.types as types
 
 # Version information
-__version__ = "1.14.0"
+__version__ = "1.14.1"
 __author__ = "Jason Cheng (Jason Tools) - AI Collaboration"
 __license__ = "MIT"
 
@@ -354,7 +358,7 @@ class LogAnalyzer:
             
         stream_filter = _streams_clause(streams)
         
-        if query == "*":
+        if query is None or str(query).strip() in _MATCH_ALL_QUERIES:
             return stream_filter
         else:
             return f"({query}) AND {stream_filter}"
