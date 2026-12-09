@@ -20,6 +20,20 @@ MCP client ──/mcp:8190──> mcp_comfyui.py ──HTTP:8189──> imgapi.p
 - `imgapi.py` — a small HTTP API in front of ComfyUI (standard library only). Usable on its own from scripts or `curl`.
 - `comfy-gen` — command-line generator: builds the FLUX.2 klein workflow (with up to 10 reference images), submits it to ComfyUI and saves the PNG.
 
+## Compared with Comfy-Org's comfy-mcp
+
+[comfy-mcp](https://github.com/Comfy-Org/comfy-mcp) is the official, full-featured server: about 40 tools to run any workflow or template, search nodes and models, install nodes, download models and launch or update ComfyUI. Each client installs it locally (stdio, with `comfy-cli`), and it is licensed AGPL-3.0 or commercial.
+
+This server does one job instead:
+
+- **Image generation and editing only** — 4 tools, a fixed FLUX.2 klein workflow with aspect, size and up to 10 reference images, so small local models use it correctly.
+- **One shared service** — a streamable HTTP endpoint on the GPU host; clients only need the URL.
+- **GPU sharing built in** — can hand the GPU between ComfyUI and another service (e.g. an LLM server), and tells the model to ask the user first.
+- **Small blast radius** — cannot install nodes, download models or change ComfyUI.
+- **MIT**, `mcp<2` only; imgapi uses the Python standard library.
+
+Use comfy-mcp if you want an agent to build and run arbitrary ComfyUI workflows.
+
 ## Tools
 
 - `image_status` — is ComfyUI running (and the GPU-sharing service, if configured).

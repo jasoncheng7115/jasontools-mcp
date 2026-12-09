@@ -20,6 +20,20 @@ MCP 用戶端 ──/mcp:8190──> mcp_comfyui.py ──HTTP:8189──> imgap
 - `imgapi.py`：ComfyUI 前面的小型 HTTP API (只用標準函式庫)，也可以直接用腳本或 `curl` 呼叫。
 - `comfy-gen`：命令列產圖工具，組出 FLUX.2 klein 工作流程 (最多 10 張參考圖)，送進 ComfyUI 並存成 PNG。
 
+## 與官方 comfy-mcp 的差別
+
+[comfy-mcp](https://github.com/Comfy-Org/comfy-mcp) 是 Comfy-Org 的官方版，功能完整：約 40 個工具，可以跑任意工作流程與範本、搜尋節點與模型、安裝節點、下載模型、啟動或更新 ComfyUI。每個用戶端要在本機安裝 (stdio，搭配 `comfy-cli`)，授權為 AGPL-3.0 或商業授權。
+
+這個伺服器只做一件事：
+
+- **只有產圖與修圖**：4 個工具，固定的 FLUX.2 klein 工作流程，可指定比例、尺寸與最多 10 張參考圖，小模型也能正確使用。
+- **一個共用服務**：在 GPU 主機上提供 streamable HTTP 端點，用戶端只需要網址。
+- **內建 GPU 共用**：可以在 ComfyUI 與另一個服務 (例如 LLM 服務) 之間切換 GPU，並提示模型先詢問使用者。
+- **影響範圍小**：不能安裝節點、下載模型或修改 ComfyUI。
+- **MIT 授權**，只需要 `mcp<2`；imgapi 只用 Python 標準函式庫。
+
+需要讓 AI 助手自行組合、執行任意 ComfyUI 工作流程時，請用 comfy-mcp。
+
 ## 工具
 
 - `image_status`：ComfyUI 是否在執行 (有設定共用 GPU 的服務時，一併回報它的狀態)。
