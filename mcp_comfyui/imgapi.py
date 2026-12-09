@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Small HTTP API in front of ComfyUI (FLUX.2 klein 4B), used by mcp_comfyui.py. Standard library only.
+"""Small HTTP API in front of ComfyUI (MOSS-Image, Z-Image-Turbo, FLUX.2 klein 4B), used by mcp_comfyui.py. Standard library only.
 
 GET  /status                -> {"comfyui": bool[, "<GPU_EXCLUSIVE_NAME>": bool]}
 GET  /generate?prompt=...&width=1024&height=1024&seed=N&auto_start=0  -> image/png
-POST /generate  JSON {"prompt", "width", "height", "seed", "negative", "auto_start", "images", "keep_size"}
+POST /generate  JSON {"prompt", "model" (moss|zimage|klein), "width", "height", "steps", "seed", "negative",
+                      "auto_start", "images", "keep_size"}
+                model: default moss, or klein when images are given; images/keep_size work with klein only
+                steps: 0 or missing = model default (moss 15, zimage 8, klein 4)
                 or multipart/form-data (fields + image files as references)  -> image/png
 POST /upload    multipart/form-data image files -> {"ids": [...]} (reference image ids)
 POST /switch?to=comfyui|<GPU_EXCLUSIVE_NAME>  -> status + "rc"
@@ -38,7 +41,9 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
+MODELS = ("moss", "zimage", "klein")
+GEN_TIMEOUT = 1900
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 env = os.environ.get
@@ -214,9 +219,20 @@ class H(BaseHTTPRequestHandler):
         t = lambda v: str(v).lower() in ("1", "true", "yes", "on")
         if not q.get("prompt"):
             return self.send(400, {"error": "prompt required"})
-        model = str(q.get("model") or "klein")
-        if model != "klein":
-            return self.send(400, {"error": "model must be klein"})
+        imgs = q.get("images") or []
+        if isinstance(imgs, str):
+            imgs = [x for x in imgs.split(",") if x]
+        model = str(q.get("model") or ("klein" if imgs else "moss"))
+        if model not in MODELS:
+            return self.send(400, {"error": "model must be one of: " + ", ".join(MODELS)})
+        if model != "klein" and (imgs or t(q.get("keep_size", False))):
+            return self.send(400, {"error": f"{model} does not support reference images (images/keep_size); use klein"})
+        try:
+            steps = int(q.get("steps") or 0)
+        except ValueError:
+            return self.send(400, {"error": "steps must be an integer"})
+        if not 0 <= steps <= 50:
+            return self.send(400, {"error": "steps must be 1-50 (0 = model default)"})
         if not up():
             if not t(q.get("auto_start", False)):
                 hint = f" (stops {EXCL})" if EXCL else ""
@@ -228,14 +244,13 @@ class H(BaseHTTPRequestHandler):
         os.close(fd)
         try:
             cmd = [GEN, str(q["prompt"]), "-W", str(int(q.get("width", 1536))), "-H", str(int(q.get("height", 1536))),
-                   "-o", out, "--comfy-url", COMFY]
+                   "-o", out, "--comfy-url", COMFY, "--model", model]
+            if steps:
+                cmd += ["--steps", str(steps)]
             if q.get("seed") not in (None, ""):
                 cmd += ["--seed", str(int(q["seed"]))]
             if q.get("negative"):
                 cmd += ["--negative", str(q["negative"])]
-            imgs = q.get("images") or []
-            if isinstance(imgs, str):
-                imgs = [x for x in imgs.split(",") if x]
             if len(imgs) > 10:
                 return self.send(400, {"error": "max 10 images"})
             try:
@@ -245,8 +260,11 @@ class H(BaseHTTPRequestHandler):
                 return self.send(400, {"error": str(e)})
             if t(q.get("keep_size", False)):
                 cmd += ["--keep-size"]
-            with lock:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=1900)
+            try:
+                with lock:
+                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=GEN_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                return self.send(504, {"error": f"generation timed out after {GEN_TIMEOUT}s"})
             if r.returncode != 0:
                 return self.send(500, {"error": (r.stderr or r.stdout)[-2000:]})
             with open(out, "rb") as fh:

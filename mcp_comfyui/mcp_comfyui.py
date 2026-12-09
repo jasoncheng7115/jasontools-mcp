@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-ComfyUI Image MCP Server - image generation (FLUX.2 klein 4B) through a local ComfyUI.
+ComfyUI Image MCP Server - image generation (MOSS-Image, Z-Image-Turbo, FLUX.2 klein 4B) through a local ComfyUI.
 
 The MCP tools call imgapi.py (a small HTTP API in front of ComfyUI, same directory), which
 runs comfy-gen to build and submit the ComfyUI workflow. This server only talks to imgapi.
 
 Author: Jason Cheng (Jason Tools)
-Version: 1.0.0
+Version: 1.1.0
 License: MIT
 Repository: https://github.com/jasoncheng7115/jasontools-mcp
 
@@ -20,6 +20,14 @@ Environment:
   GPU_EXCLUSIVE_NAME name of a service that shares the GPU with ComfyUI and is stopped when
                      ComfyUI starts (e.g. an LLM server); empty = none. Must match imgapi.
 
+Changes in 1.1.0:
+- New models "moss" (MOSS-Image SFT, best at multi-line Chinese text) and "zimage" (Z-Image-Turbo,
+  short Chinese text, fast); both Apache-2.0 and text-to-image only.
+- The default model is now moss; when images are given without a model, klein is used. moss or
+  zimage with images/keep_size is refused.
+- generate_image: model is an enum, new steps parameter, size defaults to 1k for moss (1.5k for the
+  others); the description says which model to use when.
+
 Changes in 1.0.0:
 - First public release. Settings that were hard-coded (imgapi URL, public download URL, bind
   address, server name, output directory, the GPU-sharing service) come from the environment.
@@ -30,10 +38,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from typing import Literal
 
 from mcp.server.fastmcp import FastMCP, Image
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 API = os.environ.get("IMGAPI_URL", "http://127.0.0.1:8189").rstrip("/")
 PUBLIC = os.environ.get("IMGAPI_PUBLIC_URL", "").rstrip("/") or API
@@ -85,37 +94,66 @@ def switch_gpu(to: str) -> dict:
 def list_models() -> list:
     """List available image models. Pass "name" as generate_image(model=...) to choose per call (no global switch needed)."""
     return [
-        {"name": "klein", "default": True, "model": "FLUX.2 [klein] 4B distilled", "license": "Apache-2.0", "company_use": True,
-         "notes": "4 steps, ~13s at 1.5k; best realism/portraits; English prompts; supports reference images; cannot render Chinese text"},
+        {"name": "moss", "default": True, "model": "MOSS-Image SFT (bf16)", "license": "Apache-2.0", "company_use": True,
+         "developer": "OpenMOSS (Fudan University, China)",
+         "notes": "15 steps, ~47s at 1344x768 (+10-20s on first load); best at Chinese text including multi-line posters, "
+                  "menus and signs - write the prompt in Chinese and put the text in 「」; sometimes adds a few small "
+                  "unrequested characters; about 1MP is recommended (size 1k, the default for moss); text-to-image only"},
+        {"name": "zimage", "default": False, "model": "Z-Image-Turbo (bf16)", "license": "Apache-2.0", "company_use": True,
+         "developer": "Tongyi-MAI (Alibaba, China)",
+         "notes": "8 steps, ~14s at 1344x768, ~22s at 1536x1024; short Chinese text (signs, cards, titles), much faster than "
+                  "moss - put the text in 「」 and keep it short; Chinese prompts OK; long passages may mix in simplified "
+                  "characters, drop or repeat lines; text-to-image only (no reference images)"},
+        {"name": "klein", "default": False, "model": "FLUX.2 [klein] 4B distilled", "license": "Apache-2.0", "company_use": True,
+         "notes": "4 steps, ~6-13s; best realism/portraits; English prompts; the only model with reference images "
+                  "(used automatically when images are given); cannot render Chinese text"},
     ]
 
 
 @mcp.tool()
 @_doc(f"""Generate an image.
-    Prompts for klein: English works best (Chinese prompts are understood but less precise) - translate the request to English.
-    model: "klein" = FLUX.2 klein 4B (the only model; Apache-2.0, OK for company/commercial use; English prompts work best, cannot render Chinese text).
+    model (all Apache-2.0, OK for company/commercial use; moss and zimage were developed in China):
+      "moss" (default) = MOSS-Image (OpenMOSS, Fudan): best for Chinese text, including multi-line posters, menus and
+        boards. Write the prompt in Chinese and put the exact text in 「」. Slow: ~47s per image at 1k (more on first load).
+        May add a few small unrequested characters. Text-to-image only.
+      "zimage" = Z-Image-Turbo (Tongyi-MAI, Alibaba): short Chinese text (signs, titles), ~14s. Chinese prompts OK; put the
+        text in 「」 and keep it short (long passages may get simplified characters, missing or repeated lines).
+        Text-to-image only.
+      "klein" = FLUX.2 klein 4B: realism/portraits, reference images, fastest (~6-13s). Cannot render Chinese text.
+        Translate the request to English (Chinese prompts are understood but less precise).
+      If images are given and model is not set, klein is used; moss/zimage with images is an error.
     aspect: ratio like "1:1", "3:4", "4:3", "2:3", "3:2", "9:16", "16:9", "21:9" (default 1:1).
-    size: "1k" (~1MP, fast), "1.5k" (~2.25MP, default), "2k" (~4MP, native max, slower).
+    size: "1k" (~1MP, fast), "1.5k" (~2.25MP), "2k" (~4MP, slower). Default: 1k for moss (its recommended size), 1.5k for
+      zimage and klein.
     width/height: exact pixels (multiples of 32); overrides aspect/size when both given.
+    steps: sampling steps, 0 = model default (moss 15, zimage 8, klein 4). More steps are slower and rarely better.
     auto_start=True starts ComfyUI if not running - {_STOPS}.
-    images: up to 10 reference images to compose/edit, given as upload ids or http(s) URLs.
+    images (klein only): up to 10 reference images to compose/edit, given as upload ids or http(s) URLs.
       To use local files, first upload them from the shell:
         curl -s -F file=@a.png -F file=@b.png {PUBLIC}/upload   -> {{"ids": ["...png", ...]}}
       Write the prompt in English and refer to each reference by number AND a short description of its content,
         e.g. "the left screen displays the night market photo from image 1, the right screen displays the business card from image 2"
         (bare "image 1/image 2" without descriptions often makes klein reuse one image everywhere).
-    keep_size: output canvas follows image1 (for editing a single photo) instead of aspect/size.
+    keep_size (klein only): output canvas follows image1 (for editing a single photo) instead of aspect/size.
     Returns the image plus a download URL (curl -o file.png URL).""")
-def generate_image(prompt: str, model: str = "klein", aspect: str = "", size: str = "1.5k", width: int = 0, height: int = 0,
-                   seed: int | None = None, negative: str = "", auto_start: bool = False,
-                   images: list[str] | None = None, keep_size: bool = False) -> list:
+def generate_image(prompt: str, model: Literal["moss", "zimage", "klein"] | None = None, aspect: str = "", size: str = "",
+                   width: int = 0, height: int = 0, steps: int = 0, seed: int | None = None, negative: str = "",
+                   auto_start: bool = False, images: list[str] | None = None, keep_size: bool = False) -> list:
+    if not model:
+        model = "klein" if images else "moss"
+    if model != "klein" and (images or keep_size):
+        raise ValueError(f"{model} does not support reference images (images/keep_size); use model=\"klein\"")
+    if not 0 <= steps <= 50:
+        raise ValueError("steps must be 1-50 (0 = model default)")
     if not (width and height):
         a, b = (float(x) for x in (aspect or "1:1").split(":"))
-        side = {"1k": 1024, "1.5k": 1536, "2k": 2048}.get(size.lower(), 1536)
+        side = {"1k": 1024, "1.5k": 1536, "2k": 2048}.get((size or ("1k" if model == "moss" else "1.5k")).lower(), 1536)
         px = side * side
         width = int(round((px * a / b) ** 0.5 / 32)) * 32
         height = int(round((px * b / a) ** 0.5 / 32)) * 32
     body = {"prompt": prompt, "model": model, "width": width, "height": height, "negative": negative, "auto_start": auto_start}
+    if steps:
+        body["steps"] = steps
     if seed is not None:
         body["seed"] = seed
     if images:

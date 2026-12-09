@@ -1,10 +1,10 @@
 # ComfyUI 產圖 MCP 伺服器
 
-讓 LLM 用戶端 (Claude Code、Claude Desktop、OpenCode、Open WebUI …) 透過**自架的 [ComfyUI](https://github.com/comfyanonymous/ComfyUI)**，在自己的 GPU 上產生與編修圖片的 [Model Context Protocol](https://modelcontextprotocol.io) (MCP) 伺服器。模型是 **FLUX.2 [klein] 4B** (Apache-2.0，公司可用)。
+讓 LLM 用戶端 (Claude Code、Claude Desktop、OpenCode、Open WebUI …) 透過**自架的 [ComfyUI](https://github.com/comfyanonymous/ComfyUI)**，在自己的 GPU 上產生與編修圖片的 [Model Context Protocol](https://modelcontextprotocol.io) (MCP) 伺服器。有三個模型：**MOSS-Image** (預設，中文字最好)、**Z-Image-Turbo** (短中文字，速度快)、**FLUX.2 [klein] 4B** (寫實與參考圖)，都是 Apache-2.0，公司可用。
 
 - 作者：Jason Cheng (Jason Tools)
 - 授權：MIT
-- 版本：1.0.0
+- 版本：1.1.0
 - 傳輸：`streamable-http`，路徑 `/mcp` (連接埠 8190)
 - 語言：[English](README.md) · [繁體中文](README_zh-TW.md)
 
@@ -18,7 +18,7 @@ MCP 用戶端 ──/mcp:8190──> mcp_comfyui.py ──HTTP:8189──> imgap
 
 - `mcp_comfyui.py`：MCP 伺服器 (4 個工具)，只跟 imgapi 溝通。
 - `imgapi.py`：ComfyUI 前面的小型 HTTP API (只用標準函式庫)，也可以直接用腳本或 `curl` 呼叫。
-- `comfy-gen`：命令列產圖工具，組出 FLUX.2 klein 工作流程 (最多 10 張參考圖)，送進 ComfyUI 並存成 PNG。
+- `comfy-gen`：命令列產圖工具，組出 MOSS-Image、Z-Image-Turbo 或 FLUX.2 klein 工作流程 (klein 可帶最多 10 張參考圖)，送進 ComfyUI 並存成 PNG。
 
 ## 與官方 comfy-mcp 的差別
 
@@ -26,7 +26,7 @@ MCP 用戶端 ──/mcp:8190──> mcp_comfyui.py ──HTTP:8189──> imgap
 
 這個伺服器只做一件事：
 
-- **只有產圖與修圖**：4 個工具，固定的 FLUX.2 klein 工作流程，可指定比例、尺寸與最多 10 張參考圖，小模型也能正確使用。
+- **只有產圖與修圖**：4 個工具，固定的工作流程 (MOSS-Image、Z-Image-Turbo、FLUX.2 klein)，可指定比例、尺寸與最多 10 張參考圖，小模型也能正確使用。
 - **一個共用服務**：在 GPU 主機上提供 streamable HTTP 端點，用戶端只需要網址。
 - **內建 GPU 共用**：可以在 ComfyUI 與另一個服務 (例如 LLM 服務) 之間切換 GPU，並提示模型先詢問使用者。
 - **影響範圍小**：不能安裝節點、下載模型或修改 ComfyUI。
@@ -37,21 +37,30 @@ MCP 用戶端 ──/mcp:8190──> mcp_comfyui.py ──HTTP:8189──> imgap
 ## 工具
 
 - `image_status`：ComfyUI 是否在執行 (有設定共用 GPU 的服務時，一併回報它的狀態)。
-- `list_models`：可用模型 (目前只有 `klein`)。
+- `list_models`：可用模型 (`moss`、`zimage`、`klein`)，附授權與說明。
 - `switch_gpu(to)`：啟動 ComfyUI，或把 GPU 還給共用 GPU 的服務。工具說明會要求模型先詢問使用者。
-- `generate_image(prompt, model="klein", aspect, size="1.5k", width, height, seed, negative, auto_start=False, images, keep_size=False)`
-  - `aspect`：`1:1`、`3:4`、`4:3`、`2:3`、`3:2`、`9:16`、`16:9`、`21:9`；`size`：`1k` (約 1 MP)、`1.5k` (約 2.25 MP)、`2k` (約 4 MP)。
+- `generate_image(prompt, model="moss"|"zimage"|"klein", aspect, size, width, height, steps, seed, negative, auto_start=False, images, keep_size=False)`
+  - `model`：預設 `moss`；有帶 `images` 但沒指定模型時用 `klein`。
+  - `aspect`：`1:1`、`3:4`、`4:3`、`2:3`、`3:2`、`9:16`、`16:9`、`21:9`；`size`：`1k` (約 1 MP)、`1.5k` (約 2.25 MP)、`2k` (約 4 MP)。`moss` 預設 `1k` (官方建議尺寸)，其他模型預設 `1.5k`。
   - `width`／`height`：指定像素 (32 的倍數)，會蓋過 `aspect`／`size`。
-  - `images`：最多 10 張參考圖 (上傳 id 或 http(s) 網址)，用來合成或編修；`keep_size` 讓輸出尺寸跟第 1 張圖一樣。
+  - `steps`：取樣步數，`0` 表示用模型預設值 (`moss` 15、`zimage` 8、`klein` 4)。
+  - `negative`：負面提示詞，只有 `moss` 會用到。
+  - `images` (僅 klein)：最多 10 張參考圖 (上傳 id 或 http(s) 網址)，用來合成或編修；`keep_size` 讓輸出尺寸跟第 1 張圖一樣。`moss` 或 `zimage` 帶 `images` 會回錯誤。
   - `auto_start`：ComfyUI 沒在執行時自動啟動 (會停掉共用 GPU 的服務)。
   - 回傳圖片與下載網址。
 
-提示詞用英文效果最好；klein 畫不出中文字。
+怎麼選模型：
+
+- `moss` (預設)：MOSS-Image SFT (復旦大學 OpenMOSS，中國)，中文字效果最好，多行文字的海報、菜單、黑板都寫得對。提示詞直接用中文，要寫的字用「」框起來。1344x768 一張約 47 秒 (第一次載入再多 10–20 秒)；偶爾會多出幾個沒要求的小字。只能文字產圖。
+- `zimage`：Z-Image-Turbo (通義 Tongyi-MAI，阿里巴巴，中國)，適合招牌、標題等短字，約 14 秒。要寫的字用「」框起來，字數少一點比較準 (長段文字可能混入簡體字、漏字或整行重複)。只能文字產圖。
+- `klein`：FLUX.2 klein 4B，寫實與人像、參考圖、速度最快 (約 6–13 秒)。提示詞用英文效果最好，畫不出中文字。
+
+`moss` 用 `2k` 或第一次載入時可能超過 2 分鐘。伺服器最多等約 30 分鐘，但有些 MCP 用戶端會先逾時，必要時調高用戶端的工具逾時 (Claude Code：`MCP_TOOL_TIMEOUT`，單位毫秒)。
 
 ## imgapi 端點
 
 - `GET /status` → `{"comfyui": true|false}`，有設定時再加上 `"<GPU_EXCLUSIVE_NAME>": true|false`。
-- `POST /generate` (JSON 或 multipart)／`GET /generate?prompt=…` → `image/png`，產圖資訊放在 `X-Gen-Info` 標頭。
+- `POST /generate` (JSON 或 multipart)／`GET /generate?prompt=…` → `image/png`，產圖資訊放在 `X-Gen-Info` 標頭。欄位：`prompt`、`model` (預設 `moss`，有參考圖時為 `klein`)、`width`、`height`、`steps`、`seed`、`negative`、`auto_start`、`images`、`keep_size`。
 - `POST /upload` (multipart，欄位名稱 `file`，可重複) → `{"ids": [...]}`，給 `images` 使用。
 - `POST /switch?to=comfyui|<GPU_EXCLUSIVE_NAME>` → 狀態加上 `rc`。
 - `GET /files/<name>` → MCP 伺服器存下的檔案。
@@ -60,7 +69,16 @@ imgapi **沒有認證**，請綁在信任的網路 (`IMGAPI_HOST`) 或放在反�
 
 ## 需求
 
-- ComfyUI，並放好這些檔案：
+- ComfyUI，並放好下列模型檔 (只需要放會用到的模型；預設是 `moss`)。`moss` 約需 14 GB VRAM。
+- `moss`，取自 Comfy-Org/MOSS-Image：
+  - `models/diffusion_models/moss_image_sft_bf16.safetensors`
+  - `models/text_encoders/qwen3.5_9b_int8_convrot.safetensors`
+  - `models/vae/flux2-vae.safetensors` (與 `klein` 共用)
+- `zimage`，取自 Comfy-Org/Z-Image-Turbo：
+  - `models/diffusion_models/z_image_turbo_bf16.safetensors`
+  - `models/text_encoders/qwen_3_4b.safetensors` (與 `klein` 共用)
+  - `models/vae/z_image_ae.safetensors` (即該 repo 的 `ae.safetensors`，改名以免跟其他模型撞名)
+- `klein`：
   - `models/diffusion_models/flux-2-klein-4b.safetensors`
   - `models/text_encoders/qwen_3_4b.safetensors`
   - `models/vae/flux2-vae.safetensors`
@@ -140,4 +158,5 @@ claude mcp add --transport http --scope user comfyui-image http://gpu-host.examp
 
 ## 變更紀錄
 
+- **v1.1.0** — 新增 `moss` (MOSS-Image SFT，15 步，多行中文字最好) 與 `zimage` (Z-Image-Turbo，8 步，短中文字) 兩個模型，都只能文字產圖。**預設模型改成 `moss`** (MCP 工具、imgapi、comfy-gen 都一樣)；帶參考圖但沒指定模型時用 `klein`，`moss`／`zimage` 帶 `images`／`keep_size` 會回錯誤。新增 `steps` 參數；`moss` 的 `size` 預設 `1k`。`generate_image` 的 `model` 改成列舉值，說明裡寫清楚各模型的用途。產圖逾時時 imgapi 回 504。
 - **v1.0.0** — 第一個公開版本 (2026-10 起實際使用)。寫死的設定改成環境變數；imgapi 預設拒絕指向私有位址的參考圖網址，轉址時也會重新檢查，任何錯誤路徑都會刪除暫存檔。
