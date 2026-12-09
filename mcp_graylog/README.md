@@ -4,7 +4,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for **G
 
 - **Author:** Jason Cheng (Jason Tools)
 - **License:** MIT
-- **Version:** 1.13.0
+- **Version:** 1.14.0
 - **Transports:** `stdio` (default), `sse`, `streamable-http`
 - **Languages:** [English](README.md) · [繁體中文](README_zh-TW.md)
 
@@ -261,6 +261,7 @@ Hidden from the tool list unless `GRAYLOG_ENABLE_DEBUG_TOOLS=1`.
 
 ## Changelog (recent)
 
+- **v1.14.0** — Searching several streams at once returned nothing: the clause was `streams:a,b`, which matches no message (Graylog 7.2 also returns 0 for `filter=streams:a,b`); it is now `streams:(a OR b)`. Non-admin (Reader) accounts get 403 on `/search/universal/*` without a stream filter; the search is now repeated per readable stream (`filter=streams:<id>`, enabled streams from `GET /streams`, cached 30 minutes), messages merged by `_id`, sorted and paged, and totals summed (`total_results_approximate` when several streams are searched). An account with no shared stream gets a clear error instead of a bare 403. Admin accounts are unaffected.
 - **v1.13.0** — New `aggregate_logs` (group by up to 3 fields or time buckets; count, card, min, max, sum, avg, latest, percentile, stddev; rows capped at 10000, buckets at 500) and `discover_fields`. Tools that match nothing add `zero_result_hints`: the condition at fault, unknown/empty fields with similar names, keyword case mismatches and words that are another field's value, each with a corrected query and its count (at most 10 requests / 20 s). `analyze_source_distribution` uses an exact pivot instead of a sample. Totals come from one pivot request; a zero result no longer runs the message search (a 1-hour zero-result `get_log_sample` went from 17 s to under 3 s, hints included). Notification titles are masked like descriptions.
 - **v1.12.0** — `get_log_statistics` and `get_log_level_analysis` aggregate in OpenSearch (exact, whole range) instead of sampling: a 1-hour call on a busy Graylog 7.2 went from ~65 s / 52 requests to 0.5 s / 3. Error/warning rates now count numeric syslog levels. Queries `*`, `*:*` and empty are sent in the form each endpoint accepts, universal searches stay within the 10000 result window, and endpoints answering 404/405/415 are skipped instead of retried. Embedding: no side effects on import, `call_tool(..., config=...)` per call, limits via environment variables. Debug tools hidden unless `GRAYLOG_ENABLE_DEBUG_TOOLS=1`.
 - **v1.11.0** — Added 5 read-only event/alert tools (`list_event_definitions`, `get_event_definition`, `search_events`, `get_event_source_messages`, `list_event_notifications`). Notifications never return recipients, URLs, tokens, passwords, headers or templates, and emails/URLs/IPs in their descriptions are masked.

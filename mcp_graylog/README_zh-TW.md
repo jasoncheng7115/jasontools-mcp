@@ -4,7 +4,7 @@
 
 - 作者：Jason Cheng (Jason Tools)
 - 授權：MIT
-- 版本：1.13.0
+- 版本：1.14.0
 - 傳輸方式：`stdio` (預設)、`sse`、`streamable-http`
 - 語言：[English](README.md) · [繁體中文](README_zh-TW.md)
 
@@ -260,6 +260,7 @@ uvx mcpo --port 8001 --api-key "YOUR_MCPO_KEY" -- \
 
 ## 變更記錄 (近期)
 
+- **v1.14.0** — 同時指定多個串流時查不到任何資料：條件寫成 `streams:a,b` 不會符合任何訊息 (Graylog 7.2 的 `filter=streams:a,b` 也一樣回 0)，現在改成 `streams:(a OR b)`。非管理員 (Reader) 帳號查 `/search/universal/*` 時若沒帶串流篩選會收到 403；現在會改成對帳號讀得到的每個串流各查一次 (`filter=streams:<id>`，串流清單取自 `GET /streams`，只取啟用中的，快取 30 分鐘)，依 `_id` 去重、排序後再分頁，總數為各串流相加 (查多個串流時標示 `total_results_approximate`)。帳號沒有被分享任何串流時，回覆明確的錯誤訊息，不再只回 403。管理員帳號不受影響。
 - **v1.13.0** — 新增 `aggregate_logs` (最多 3 個分組欄位或時間分桶；count、card、min、max、sum、avg、latest、percentile、stddev；最多 10000 列、500 個時間分桶) 與 `discover_fields`。查無結果的工具會附上 `zero_result_hints`：哪個條件出問題、不存在或沒有資料的欄位與相近欄位名稱、keyword 大小寫不符、字其實是另一個欄位的值，每項都附改好的查詢與實際筆數 (最多 10 個請求、20 秒)。`analyze_source_distribution` 改用精確的 pivot 彙總，不再抽樣。總筆數改由一次 pivot 請求取得，結果為 0 時不再搜尋訊息 (1 小時、查無結果的 `get_log_sample` 從 17 秒降到 3 秒內，含提示)。通知標題也比照說明遮蔽。
 - **v1.12.0** — `get_log_statistics` 與 `get_log_level_analysis` 改在 OpenSearch 彙總 (整個範圍、精確計數)，不再取樣：在忙碌的 Graylog 7.2 上，1 小時的查詢從約 65 秒、52 個請求降到 0.5 秒、3 個請求。錯誤／警告比率會計入數字型 syslog 等級。`*`、`*:*` 與空查詢會依各端點接受的格式送出，universal 搜尋不超過 10000 筆的結果上限，回 404/405/415 的端點直接略過不再重試。嵌入使用：匯入時沒有副作用，可用 `call_tool(..., config=...)` 逐次指定連線，上限可用環境變數調整。除錯工具預設不列出，設 `GRAYLOG_ENABLE_DEBUG_TOOLS=1` 才會出現。
 - **v1.11.0** — 新增 5 個唯讀事件／告警工具 (`list_event_definitions`、`get_event_definition`、`search_events`、`get_event_source_messages`、`list_event_notifications`)。通知一律不回傳收件人、URL、權杖、密碼、標頭或範本，說明裡的 Email、URL、IP 也會遮蔽。
