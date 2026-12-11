@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Text-to-image via the ComfyUI API. Part of mcp_comfyui.
 Models (all Apache-2.0):
-  moss   = MOSS-Image SFT (default; text only, best at multi-line Chinese text)
+  moss   = MOSS-Image SFT (default; text only, best at Chinese text; describe the scene in English and put the
+           Chinese text in English double quotes)
   zimage = Z-Image-Turbo (text only, short Chinese text, fast)
   klein  = FLUX.2 klein 4B (fastest, the only one with reference images; used when --image is given without --model)
 usage: comfy-gen "prompt" [--model moss|zimage|klein] [--image a.png --image b.png] [--keep-size] [-W 1536] [-H 1536]
@@ -12,7 +13,7 @@ Needs in ComfyUI models/:
   zimage: diffusion_models/z_image_turbo_bf16.safetensors, text_encoders/qwen_3_4b.safetensors, vae/z_image_ae.safetensors
   klein:  diffusion_models/flux-2-klein-4b.safetensors, text_encoders/qwen_3_4b.safetensors, vae/flux2-vae.safetensors
 Prints saved file path(s); seed and time go to stderr.
-Version 1.1.0 - Jason Cheng (Jason Tools), MIT."""
+Version 1.1.1 - Jason Cheng (Jason Tools), MIT."""
 import argparse, json, random, time, urllib.request, urllib.parse, uuid, os, sys
 
 p = argparse.ArgumentParser()
@@ -74,17 +75,20 @@ def zimage_graph():
 MOSS_NEGATIVE = "nsfw, worst quality, bad anatomy, watermark, jpeg artifact"
 
 def moss_graph():
- # MOSS-Image SFT text-to-image, as Comfy-Org's image_moss_image_t2i template (15 steps instead of 25: same text and
- # image quality in tests, ~40% faster)
+ # MOSS-Image SFT text-to-image, as Comfy-Org's image_moss_image_t2i template, with skip layer guidance (the
+ # model's default; without it layouts break and text turns to gibberish). cfg 3 and 15 steps gave the best text
+ # and layout in tests (25 steps: same quality, ~70% slower).
  return {
   "unet": {"class_type": "UNETLoader", "inputs": {"unet_name": "moss_image_sft_bf16.safetensors", "weight_dtype": "default"}},
+  "slg": {"class_type": "SkipLayerGuidanceDiTSimple", "inputs": {"model": ["unet", 0], "double_layers": "",
+          "single_layers": "22", "start_percent": 0.0, "end_percent": 0.5}},
   "clip": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen3.5_9b_int8_convrot.safetensors", "type": "moss_image", "device": "default"}},
   "vae": {"class_type": "VAELoader", "inputs": {"vae_name": "flux2-vae.safetensors"}},
   "pos": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["clip", 0], "text": a.prompt}},
   "neg": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["clip", 0], "text": a.negative or MOSS_NEGATIVE}},
   "latent": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": a.width, "height": a.height, "batch_size": 1}},
-  "sample": {"class_type": "KSampler", "inputs": {"model": ["unet", 0], "positive": ["pos", 0], "negative": ["neg", 0],
-             "latent_image": ["latent", 0], "seed": seed, "steps": steps, "cfg": 2.5, "sampler_name": "er_sde",
+  "sample": {"class_type": "KSampler", "inputs": {"model": ["slg", 0], "positive": ["pos", 0], "negative": ["neg", 0],
+             "latent_image": ["latent", 0], "seed": seed, "steps": steps, "cfg": 3.0, "sampler_name": "er_sde",
              "scheduler": "simple", "denoise": 1.0}},
   "decode": {"class_type": "VAEDecode", "inputs": {"samples": ["sample", 0], "vae": ["vae", 0]}},
   "save": {"class_type": "SaveImage", "inputs": {"images": ["decode", 0], "filename_prefix": "comfy-gen"}},

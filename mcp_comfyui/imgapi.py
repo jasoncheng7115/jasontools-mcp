@@ -41,7 +41,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 MODELS = ("moss", "zimage", "klein")
 GEN_TIMEOUT = 1900
 

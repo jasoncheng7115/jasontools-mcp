@@ -4,7 +4,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that le
 
 - **Author:** Jason Cheng (Jason Tools)
 - **License:** MIT
-- **Version:** 1.1.0
+- **Version:** 1.1.1
 - **Transport:** `streamable-http` at `/mcp` (port 8190)
 - **Languages:** [English](README.md) · [繁體中文](README_zh-TW.md)
 
@@ -51,7 +51,7 @@ Use comfy-mcp if you want an agent to build and run arbitrary ComfyUI workflows.
 
 Which model:
 
-- `moss` (default) — MOSS-Image SFT (OpenMOSS, Fudan University, China): the best at Chinese text, including multi-line posters, menus and boards. Write the prompt in Chinese and put the exact text in 「」. About 47 s per image at 1344x768 (10–20 s more on first load); it sometimes adds a few small unrequested characters. Text-to-image only.
+- `moss` (default) — MOSS-Image SFT (OpenMOSS, Fudan University, China): the best at Chinese text, including multi-line posters, menus and boards. Describe the scene, style and layout in English and put the Chinese text in English double quotes, e.g. `a title reads "開源企業應用架構"`. Large text is the most accurate; small text and rare characters fail consistently (e.g. 擬, 牆; 網路 becomes 網絡), so reword them. About 50 s per image at 1k (20–40 s more for the first image after switching models); it sometimes adds a few small unrequested characters. Text-to-image only.
 - `zimage` — Z-Image-Turbo (Tongyi-MAI, Alibaba, China): short Chinese text such as signs and titles, about 14 s. Put the text in 「」 and keep it short (long passages may get simplified characters, missing or repeated lines). Text-to-image only.
 - `klein` — FLUX.2 klein 4B: realism and portraits, reference images, fastest (about 6–13 s). English prompts work best; it cannot render Chinese text.
 
@@ -158,5 +158,6 @@ Both units read `~/.config/mcp_comfyui.env`.
 
 ## Changelog
 
+- **v1.1.1** — `moss` now uses skip layer guidance (the model's default, missing in 1.1.0) and cfg 3; without it, layouts often broke and text turned to gibberish. New prompting advice for `moss`: describe the image in English and put the Chinese text in English double quotes.
 - **v1.1.0** — New models `moss` (MOSS-Image SFT, 15 steps, best at multi-line Chinese text) and `zimage` (Z-Image-Turbo, 8 steps, short Chinese text); both text-to-image only. **The default model is now `moss`** (for the MCP tool, imgapi and comfy-gen); calls with reference images and no model use `klein`, and `moss`/`zimage` with `images`/`keep_size` are refused. New `steps` parameter; `size` defaults to `1k` for `moss`. `generate_image`'s `model` is an enum and its description says which model to use when. imgapi returns 504 when a generation times out.
 - **v1.0.0** — First public release (in use since 2026-10). Hard-coded settings moved to environment variables; imgapi refuses reference image URLs on private addresses by default, re-checks redirects, and removes its temporary file on every error path.

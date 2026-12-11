@@ -4,7 +4,7 @@
 
 - 作者：Jason Cheng (Jason Tools)
 - 授權：MIT
-- 版本：1.1.0
+- 版本：1.1.1
 - 傳輸：`streamable-http`，路徑 `/mcp` (連接埠 8190)
 - 語言：[English](README.md) · [繁體中文](README_zh-TW.md)
 
@@ -51,7 +51,7 @@ MCP 用戶端 ──/mcp:8190──> mcp_comfyui.py ──HTTP:8189──> imgap
 
 怎麼選模型：
 
-- `moss` (預設)：MOSS-Image SFT (復旦大學 OpenMOSS，中國)，中文字效果最好，多行文字的海報、菜單、黑板都寫得對。提示詞直接用中文，要寫的字用「」框起來。1344x768 一張約 47 秒 (第一次載入再多 10–20 秒)；偶爾會多出幾個沒要求的小字。只能文字產圖。
+- `moss` (預設)：MOSS-Image SFT (復旦大學 OpenMOSS，中國)，中文字效果最好，適合多行文字的海報、菜單、黑板。提示詞用英文描述畫面、風格與版面，要寫的中文字放在英文雙引號裡，例如 `a title reads "開源企業應用架構"`。大字最準；小字與少見的字會固定寫錯 (例如「擬」、「牆」，「網路」會變「網絡」)，遇到時請換個說法。1k 一張約 50 秒 (換模型後的第一張再多 20–40 秒)；偶爾會多出幾個沒要求的小字。只能文字產圖。
 - `zimage`：Z-Image-Turbo (通義 Tongyi-MAI，阿里巴巴，中國)，適合招牌、標題等短字，約 14 秒。要寫的字用「」框起來，字數少一點比較準 (長段文字可能混入簡體字、漏字或整行重複)。只能文字產圖。
 - `klein`：FLUX.2 klein 4B，寫實與人像、參考圖、速度最快 (約 6–13 秒)。提示詞用英文效果最好，畫不出中文字。
 
@@ -158,5 +158,6 @@ claude mcp add --transport http --scope user comfyui-image http://gpu-host.examp
 
 ## 變更紀錄
 
+- **v1.1.1** — `moss` 加上 skip layer guidance (模型預設值，1.1.0 漏掉了)，cfg 改成 3；沒有它時版面常崩壞、文字變亂碼。`moss` 提示詞的建議改成：用英文描述畫面，要寫的中文字放在英文雙引號裡。
 - **v1.1.0** — 新增 `moss` (MOSS-Image SFT，15 步，多行中文字最好) 與 `zimage` (Z-Image-Turbo，8 步，短中文字) 兩個模型，都只能文字產圖。**預設模型改成 `moss`** (MCP 工具、imgapi、comfy-gen 都一樣)；帶參考圖但沒指定模型時用 `klein`，`moss`／`zimage` 帶 `images`／`keep_size` 會回錯誤。新增 `steps` 參數；`moss` 的 `size` 預設 `1k`。`generate_image` 的 `model` 改成列舉值，說明裡寫清楚各模型的用途。產圖逾時時 imgapi 回 504。
 - **v1.0.0** — 第一個公開版本 (2026-10 起實際使用)。寫死的設定改成環境變數；imgapi 預設拒絕指向私有位址的參考圖網址，轉址時也會重新檢查，任何錯誤路徑都會刪除暫存檔。

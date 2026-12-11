@@ -6,7 +6,7 @@ The MCP tools call imgapi.py (a small HTTP API in front of ComfyUI, same directo
 runs comfy-gen to build and submit the ComfyUI workflow. This server only talks to imgapi.
 
 Author: Jason Cheng (Jason Tools)
-Version: 1.1.0
+Version: 1.1.1
 License: MIT
 Repository: https://github.com/jasoncheng7115/jasontools-mcp
 
@@ -19,6 +19,12 @@ Environment:
   MCP_HOST, MCP_PORT streamable HTTP bind address (default 0.0.0.0:8190), path /mcp
   GPU_EXCLUSIVE_NAME name of a service that shares the GPU with ComfyUI and is stopped when
                      ComfyUI starts (e.g. an LLM server); empty = none. Must match imgapi.
+
+Changes in 1.1.1:
+- moss: skip layer guidance (the model's default, missing in 1.1.0) and cfg 3; Chinese text and layouts
+  were often garbled without it.
+- moss prompting advice: describe the image in English and put the Chinese text in English double
+  quotes; large text is the most accurate, small or rare characters fail.
 
 Changes in 1.1.0:
 - New models "moss" (MOSS-Image SFT, best at multi-line Chinese text) and "zimage" (Z-Image-Turbo,
@@ -42,7 +48,7 @@ from typing import Literal
 
 from mcp.server.fastmcp import FastMCP, Image
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 API = os.environ.get("IMGAPI_URL", "http://127.0.0.1:8189").rstrip("/")
 PUBLIC = os.environ.get("IMGAPI_PUBLIC_URL", "").rstrip("/") or API
@@ -96,9 +102,12 @@ def list_models() -> list:
     return [
         {"name": "moss", "default": True, "model": "MOSS-Image SFT (bf16)", "license": "Apache-2.0", "company_use": True,
          "developer": "OpenMOSS (Fudan University, China)",
-         "notes": "15 steps, ~47s at 1344x768 (+10-20s on first load); best at Chinese text including multi-line posters, "
-                  "menus and signs - write the prompt in Chinese and put the text in 「」; sometimes adds a few small "
-                  "unrequested characters; about 1MP is recommended (size 1k, the default for moss); text-to-image only"},
+         "notes": "15 steps, ~50s at 1k (+20-40s for the first image after switching models); best at Chinese text "
+                  "including multi-line posters, menus and signs. Describe the scene, style and layout in English and put "
+                  "the Chinese text in English double quotes, e.g. a title reads \"開源企業應用架構\". Large text is the most "
+                  "accurate; small text and rare characters fail consistently (e.g. 擬, 牆; 網路 becomes 網絡) - reword "
+                  "them. May add a few small unrequested characters. About 1MP is recommended (size 1k, the default for "
+                  "moss); text-to-image only"},
         {"name": "zimage", "default": False, "model": "Z-Image-Turbo (bf16)", "license": "Apache-2.0", "company_use": True,
          "developer": "Tongyi-MAI (Alibaba, China)",
          "notes": "8 steps, ~14s at 1344x768, ~22s at 1536x1024; short Chinese text (signs, cards, titles), much faster than "
@@ -114,8 +123,10 @@ def list_models() -> list:
 @_doc(f"""Generate an image.
     model (all Apache-2.0, OK for company/commercial use; moss and zimage were developed in China):
       "moss" (default) = MOSS-Image (OpenMOSS, Fudan): best for Chinese text, including multi-line posters, menus and
-        boards. Write the prompt in Chinese and put the exact text in 「」. Slow: ~47s per image at 1k (more on first load).
-        May add a few small unrequested characters. Text-to-image only.
+        boards. Write the prompt in English (scene, style, layout) and put the exact Chinese text in English double
+        quotes, e.g. a title reads "開源企業應用架構". Large text is the most accurate; small text and rare characters
+        fail consistently (e.g. 擬, 牆; 網路 becomes 網絡) - use other wording for those. May add a few small unrequested
+        characters. Slow: ~50s per image at 1k, 20-40s more for the first image after switching models. Text-to-image only.
       "zimage" = Z-Image-Turbo (Tongyi-MAI, Alibaba): short Chinese text (signs, titles), ~14s. Chinese prompts OK; put the
         text in 「」 and keep it short (long passages may get simplified characters, missing or repeated lines).
         Text-to-image only.
